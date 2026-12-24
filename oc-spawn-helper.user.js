@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn OC2 - Spawn Helper
 // @namespace    torn-oc-spawn-helper
-// @version      0.10.5
+// @version      0.10.7
 // @description  On the Recruiting tab, checks crime coverage per level (1-8), suggests ONE tier to spawn by priority, and gives you a single step button (select tier -> SPAWN -> Okay), one native click per press.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -22,7 +22,8 @@
  *    requirements, using the API data only (details are on the OC page). Its position, collapsed state and the last scope count seen on the OC page are kept in
  *    localStorage (nothing else). It never clicks anything; its link just takes you to the OC page when YOU tap it.
  *  - Home page extras (index.php, at most once per 15 min): GET /v2/faction/members (counts members whose last action is 1 day or older)
- *    and GET /v2/company/profile (your own company's trains; only a director's profile has it). Only the two numbers are kept in memory.
+ *    and GET /v2/company/profile (your own company's trains; only a director's profile has it) and, for a director, GET /v2/company/stock
+ *    (only to see whether total stock is 0). Only the resulting numbers/flags are kept in memory.
  *  - No other external sites, no websockets, no cookies. Crime data from the API is kept in memory only (never stored).
  *  - The API key is stored ONLY in this browser's localStorage, is sent only to api.torn.com, never shared.
  *  - Key access level needed: Minimal (a key with faction API access / organized crimes).
@@ -87,7 +88,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.10.5';
+  const SCRIPT_VERSION = '0.10.7';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/oc-spawn-helper.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -381,6 +382,9 @@
       #oc-spawn-helper-home .ocsh-h-collapsed{border-radius:5px}
       #oc-spawn-helper-home #oc-spawn-helper{margin:0;padding:0;border:0;background:transparent}
       #oc-spawn-helper-home .ocsh-h-line{margin:0 0 3px;font-size:12px}
+      #oc-spawn-helper-home .ocsh-h-tog{display:block;background:none;border:0;padding:0;margin:0 0 3px;font-size:12px;text-align:left;cursor:pointer;font-family:inherit}
+      #oc-spawn-helper-home .ocsh-h-list{max-height:160px;overflow:auto;margin:0 0 4px;padding-left:16px;font-size:12px}
+      #oc-spawn-helper-home .ocsh-h-list a{color:#7fc4e8}
       #oc-spawn-helper-home a.ocsh-h-go{display:block;text-align:center;background:#2c5a2c;color:#fff;padding:6px;border-radius:4px;text-decoration:none;font-weight:bold;font-size:12px;margin-top:4px}
       #${PANEL_ID} .ocsh-li{font-size:11px;color:#ddd;padding:3px 0;border-bottom:1px solid #2c2c2c}
       #${PANEL_ID} .ocsh-li a{color:#7fc4e8}
@@ -535,7 +539,7 @@
                 lastTry: 0, backoffUntil: 0, truncated: false, warnOpen: false, keyOpen: false,
                 names: {}, namesAt: 0, demand: null, pageData: null };
   // Home-page extras (api.torn.com only): company trains (only if the key owner is a director) and members inactive 1d+.
-  const extra = { trains: null, trainsOff: false, inactive: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
+  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
 
   function getKey() { try { return localStorage.getItem(KEY_STORAGE) || ''; } catch (e) { return ''; } }
   function saveKey(k) { try { localStorage.setItem(KEY_STORAGE, k); return true; } catch (e) { return false; } }
@@ -696,7 +700,12 @@
         if (json && json.error) stopOn(json.error);
         else if (json && Array.isArray(json.members)) {
           const t = Math.floor(Date.now() / 1000);
-          extra.inactive = json.members.filter((m) => m && m.last_action && typeof m.last_action.timestamp === 'number' && t - m.last_action.timestamp >= INACTIVE_SECONDS).length;
+          const list = json.members
+            .filter((m) => m && m.id !== undefined && m.last_action && typeof m.last_action.timestamp === 'number' && t - m.last_action.timestamp >= INACTIVE_SECONDS)
+            .map((m) => ({ id: m.id, name: typeof m.name === 'string' ? m.name : '', days: Math.floor((t - m.last_action.timestamp) / 86400) }))
+            .sort((a, b) => b.days - a.days); // longest inactive first
+          extra.inactiveList = list;
+          extra.inactive = list.length;
         }
       } catch (e) { console.warn('[OC Spawn Helper] members request failed', e); }
       if (!extra.blocked && !extra.trainsOff && Date.now() >= extra.backoffUntil) {
@@ -710,6 +719,15 @@
             const tr = findTrains(json, 0);
             extra.trains = tr;                 // null when the profile has no "trains" (not a director)
             if (tr === null) extra.trainsOff = true;
+          }
+          // Director only: is the company's total stock 0? (/company/stock -> { stock: [ { in_stock, ... } ] })
+          if (extra.trains !== null && !extra.blocked && Date.now() >= extra.backoffUntil) {
+            const res2 = await fetch('https://api.torn.com/v2/company/stock?striptags=true&key=' + encodeURIComponent(key));
+            const j2 = await res2.json();
+            if (j2 && j2.error) stopOn(j2.error);
+            else if (j2 && Array.isArray(j2.stock) && j2.stock.length && j2.stock.every((it) => it && typeof it.in_stock === 'number')) {
+              extra.stockEmpty = j2.stock.reduce((a, it) => a + it.in_stock, 0) === 0;
+            }
           }
         } catch (e) { console.warn('[OC Spawn Helper] company request failed', e); }
       }
@@ -725,7 +743,7 @@
       ['Data Sharing', 'Nobody'],
       ['Purpose of Use', 'Other: show OC spawn suggestions and members below OC requirements'],
       ['Key Storage & Sharing', 'Stored locally in your browser / Not shared'],
-      ['Key Access Level', 'Minimal (faction API access). Home alerts also read your own company profile (trains) and faction members.'],
+      ['Key Access Level', 'Minimal (faction API access). Home alerts also read faction members and, for a director, your own company profile (trains) and stock.'],
     ];
     const table = el('table', { className: 'ocsh-tos' }, rows.map((r) => el('tr', {}, [el('td', { textContent: r[0] }), el('td', { textContent: r[1] })])));
     const input = el('input', { type: 'password', className: 'ocsh-key', placeholder: '16-character API key', autocomplete: 'off' });
@@ -771,7 +789,7 @@
       footer.append(link('Remove key', () => {
         removeKey();
         Object.assign(api, { status: 'nokey', flagged: [], checked: 0, updatedAt: 0, msg: '', blocked: false, backoffUntil: 0, lastTry: 0, names: {}, namesAt: 0, demand: null, pageData: null });
-        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, lastTry: 0, backoffUntil: 0, blocked: false });
+        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, lastTry: 0, backoffUntil: 0, blocked: false });
         redraw();
       }));
       wrap.append(footer);
@@ -843,7 +861,7 @@
   const HOME = /^\/(index\.php)?$/.test(location.pathname);
   const HOME_ID = 'oc-spawn-helper-home';
   const OC_PAGE_URL = 'https://www.torn.com/factions.php?step=your&type=1#/tab=crimes';
-  const home = { collapsed: false, pos: null, sig: '' };
+  const home = { collapsed: false, pos: null, sig: '', inactiveOpen: false };
   let lastSavedScopes = null;
   let lastSavedScopesAt = 0;
 
@@ -929,7 +947,7 @@
   // What to show on the home page: only YES/NO signals (details are on the OC page).
   function homeAlerts() {
     const out = { spawn: false, flagged: api.status === 'ok' ? api.flagged.length : 0,
-                  inactive: extra.inactive || 0, trains: (typeof extra.trains === 'number' && extra.trains >= TRAINS_ALERT) ? extra.trains : 0 };
+                  inactive: extra.inactive || 0, stockEmpty: extra.stockEmpty === true, trains: (typeof extra.trains === 'number' && extra.trains >= TRAINS_ALERT) ? extra.trains : 0 };
     if (api.status !== 'ok' || !api.pageData || !api.demand) return out;
     const st = readStoredScopes();
     const ev = evaluateDemand(api.pageData, st ? st.n : null);
@@ -941,7 +959,7 @@
     if (!validKey(getKey())) return false;                 // opt-in: nothing on the home page without a key
     if (api.status === 'error' && api.blocked) return true; // key problem the user must fix
     const a = homeAlerts();
-    return a.spawn || a.flagged > 0 || a.inactive > 0 || a.trains > 0;
+    return a.spawn || a.flagged > 0 || a.inactive > 0 || a.trains > 0 || a.stockEmpty;
   }
 
   function renderHome() {
@@ -963,7 +981,22 @@
       if (a.spawn) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Spawn needed' }));
       if (a.flagged > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.flagged} member${a.flagged === 1 ? '' : 's'} under reqs` }));
       if (a.trains > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.trains} trains (use them)` }));
-      if (a.inactive > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.inactive} member${a.inactive === 1 ? '' : 's'} inactive 1d+` }));
+      if (a.stockEmpty) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Company stock is 0' }));
+      if (a.inactive > 0) {
+        const tog = el('button', { type: 'button', className: 'ocsh-warn ocsh-h-tog', textContent: `⚠ ${a.inactive} member${a.inactive === 1 ? '' : 's'} inactive 1d+ ${home.inactiveOpen ? '▾' : '▸'}` });
+        tog.addEventListener('click', () => { home.inactiveOpen = !home.inactiveOpen; home.sig = ''; renderHome(); }); // only redraws this box
+        parts.push(tog);
+        if (home.inactiveOpen) {
+          const ul = el('ul', { className: 'ocsh-h-list' });
+          extra.inactiveList.forEach((m) => {
+            const li = el('li');
+            li.append(el('a', { href: 'https://www.torn.com/profiles.php?XID=' + encodeURIComponent(m.id), target: '_blank', rel: 'noopener', textContent: (m.name ? m.name + ' ' : '') + '[' + m.id + ']' }));
+            li.append(document.createTextNode(' · ' + m.days + 'd'));
+            ul.append(li);
+          });
+          parts.push(ul);
+        }
+      }
     }
     parts.push(el('a', { className: 'ocsh-h-go', href: OC_PAGE_URL, textContent: 'Open OC page' }));
     root.querySelector('.ocsh-h-title').textContent = 'OC ⚠';
@@ -977,7 +1010,7 @@
     fetchMembers(false); // gated: valid key only, at most once per API_REFRESH_MS (api.torn.com only)
     fetchExtras();       // gated: home only, at most once per EXTRA_REFRESH_MS (api.torn.com only)
     const sc = readStoredScopes();
-    const sig = JSON.stringify([api.status, api.updatedAt, api.msg, api.blocked, api.flagged.length, extra.inactive, extra.trains, Object.keys(api.names).length, upd.latest, sc && sc.n, validKey(getKey())]);
+    const sig = JSON.stringify([api.status, api.updatedAt, api.msg, api.blocked, api.flagged.length, extra.inactive, extra.trains, extra.stockEmpty, home.inactiveOpen, Object.keys(api.names).length, upd.latest, sc && sc.n, validKey(getKey())]);
     if (sig === home.sig) return;
     home.sig = sig;
     renderHome();
