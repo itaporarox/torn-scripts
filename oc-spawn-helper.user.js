@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn OC2 - Spawn Helper
 // @namespace    torn-oc-spawn-helper
-// @version      0.10.7
+// @version      0.10.9
 // @description  On the Recruiting tab, checks crime coverage per level (1-8), suggests ONE tier to spawn by priority, and gives you a single step button (select tier -> SPAWN -> Okay), one native click per press.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -23,7 +23,8 @@
  *    localStorage (nothing else). It never clicks anything; its link just takes you to the OC page when YOU tap it.
  *  - Home page extras (index.php, at most once per 15 min): GET /v2/faction/members (counts members whose last action is 1 day or older)
  *    and GET /v2/company/profile (your own company's trains; only a director's profile has it) and, for a director, GET /v2/company/stock
- *    (only to see whether total stock is 0). Only the resulting numbers/flags are kept in memory.
+ *    (only to see whether total stock is 0). It also reads GET /v2/user/refills (only whether your daily energy point refill was used).
+ *    Only the resulting numbers/flags are kept in memory.
  *  - No other external sites, no websockets, no cookies. Crime data from the API is kept in memory only (never stored).
  *  - The API key is stored ONLY in this browser's localStorage, is sent only to api.torn.com, never shared.
  *  - Key access level needed: Minimal (a key with faction API access / organized crimes).
@@ -79,6 +80,7 @@
   const REQUIRED_PASS_RATE = { 1: null, 2: null, 3: 65, 4: 65, 5: 65, 6: 65, 7: 65, 8: 60 };
   const EXTRA_REFRESH_MS = 900000;   // home-only extras (trains, inactive members): at most one round per 15 minutes
   const TRAINS_ALERT = 20;           // director alert when company trains >= this (assumes +1 train/day, so 20 means >20 soon)
+  const REFILL_TRUE_MEANS_USED = true; // /user/refills booleans are undocumented; assumed true = already used today (flip if the alert looks inverted)
   const INACTIVE_SECONDS = 86400;    // member alert when last action is 1 day or older
   const API_REFRESH_MS = 300000;     // at most one automatic call per 5 minutes
   const API_MIN_MANUAL_MS = 10000;   // manual refresh: at most one per 10 seconds
@@ -88,7 +90,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.10.7';
+  const SCRIPT_VERSION = '0.10.9';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/oc-spawn-helper.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -539,7 +541,7 @@
                 lastTry: 0, backoffUntil: 0, truncated: false, warnOpen: false, keyOpen: false,
                 names: {}, namesAt: 0, demand: null, pageData: null };
   // Home-page extras (api.torn.com only): company trains (only if the key owner is a director) and members inactive 1d+.
-  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
+  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
 
   function getKey() { try { return localStorage.getItem(KEY_STORAGE) || ''; } catch (e) { return ''; } }
   function saveKey(k) { try { localStorage.setItem(KEY_STORAGE, k); return true; } catch (e) { return false; } }
@@ -708,6 +710,18 @@
           extra.inactive = list.length;
         }
       } catch (e) { console.warn('[OC Spawn Helper] members request failed', e); }
+      if (!extra.blocked && !extra.refillOff && Date.now() >= extra.backoffUntil) {
+        try {
+          const res = await fetch('https://api.torn.com/v2/user/refills?key=' + encodeURIComponent(key));
+          const json = await res.json();
+          if (json && json.error) {
+            stopOn(json.error);
+            if (![5, 2, 10, 13, 18].includes(json.error.code)) extra.refillOff = true; // no access: skip quietly
+          } else if (json && json.refills && typeof json.refills.energy === 'boolean') { // fail closed on unexpected shape
+            extra.refillUnused = REFILL_TRUE_MEANS_USED ? !json.refills.energy : json.refills.energy;
+          }
+        } catch (e) { console.warn('[OC Spawn Helper] refills request failed', e); }
+      }
       if (!extra.blocked && !extra.trainsOff && Date.now() >= extra.backoffUntil) {
         try {
           const res = await fetch('https://api.torn.com/v2/company/profile?striptags=true&key=' + encodeURIComponent(key));
@@ -743,7 +757,7 @@
       ['Data Sharing', 'Nobody'],
       ['Purpose of Use', 'Other: show OC spawn suggestions and members below OC requirements'],
       ['Key Storage & Sharing', 'Stored locally in your browser / Not shared'],
-      ['Key Access Level', 'Minimal (faction API access). Home alerts also read faction members and, for a director, your own company profile (trains) and stock.'],
+      ['Key Access Level', 'Minimal (faction API access). Home alerts also read faction members your own daily refill status and, for a director, your own company profile (trains) and stock.'],
     ];
     const table = el('table', { className: 'ocsh-tos' }, rows.map((r) => el('tr', {}, [el('td', { textContent: r[0] }), el('td', { textContent: r[1] })])));
     const input = el('input', { type: 'password', className: 'ocsh-key', placeholder: '16-character API key', autocomplete: 'off' });
@@ -789,7 +803,7 @@
       footer.append(link('Remove key', () => {
         removeKey();
         Object.assign(api, { status: 'nokey', flagged: [], checked: 0, updatedAt: 0, msg: '', blocked: false, backoffUntil: 0, lastTry: 0, names: {}, namesAt: 0, demand: null, pageData: null });
-        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, lastTry: 0, backoffUntil: 0, blocked: false });
+        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, lastTry: 0, backoffUntil: 0, blocked: false });
         redraw();
       }));
       wrap.append(footer);
@@ -947,7 +961,7 @@
   // What to show on the home page: only YES/NO signals (details are on the OC page).
   function homeAlerts() {
     const out = { spawn: false, flagged: api.status === 'ok' ? api.flagged.length : 0,
-                  inactive: extra.inactive || 0, stockEmpty: extra.stockEmpty === true, trains: (typeof extra.trains === 'number' && extra.trains >= TRAINS_ALERT) ? extra.trains : 0 };
+                  inactive: extra.inactive || 0, stockEmpty: extra.stockEmpty === true, refill: extra.refillUnused === true, trains: (typeof extra.trains === 'number' && extra.trains >= TRAINS_ALERT) ? extra.trains : 0 };
     if (api.status !== 'ok' || !api.pageData || !api.demand) return out;
     const st = readStoredScopes();
     const ev = evaluateDemand(api.pageData, st ? st.n : null);
@@ -959,7 +973,7 @@
     if (!validKey(getKey())) return false;                 // opt-in: nothing on the home page without a key
     if (api.status === 'error' && api.blocked) return true; // key problem the user must fix
     const a = homeAlerts();
-    return a.spawn || a.flagged > 0 || a.inactive > 0 || a.trains > 0 || a.stockEmpty;
+    return a.spawn || a.flagged > 0 || a.inactive > 0 || a.trains > 0 || a.stockEmpty || a.refill;
   }
 
   function renderHome() {
@@ -981,6 +995,7 @@
       if (a.spawn) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Spawn needed' }));
       if (a.flagged > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.flagged} member${a.flagged === 1 ? '' : 's'} under reqs` }));
       if (a.trains > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.trains} trains (use them)` }));
+      if (a.refill) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Energy refill not used today' }));
       if (a.stockEmpty) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Company stock is 0' }));
       if (a.inactive > 0) {
         const tog = el('button', { type: 'button', className: 'ocsh-warn ocsh-h-tog', textContent: `⚠ ${a.inactive} member${a.inactive === 1 ? '' : 's'} inactive 1d+ ${home.inactiveOpen ? '▾' : '▸'}` });
@@ -1010,7 +1025,7 @@
     fetchMembers(false); // gated: valid key only, at most once per API_REFRESH_MS (api.torn.com only)
     fetchExtras();       // gated: home only, at most once per EXTRA_REFRESH_MS (api.torn.com only)
     const sc = readStoredScopes();
-    const sig = JSON.stringify([api.status, api.updatedAt, api.msg, api.blocked, api.flagged.length, extra.inactive, extra.trains, extra.stockEmpty, home.inactiveOpen, Object.keys(api.names).length, upd.latest, sc && sc.n, validKey(getKey())]);
+    const sig = JSON.stringify([api.status, api.updatedAt, api.msg, api.blocked, api.flagged.length, extra.inactive, extra.trains, extra.stockEmpty, extra.refillUnused, home.inactiveOpen, Object.keys(api.names).length, upd.latest, sc && sc.n, validKey(getKey())]);
     if (sig === home.sig) return;
     home.sig = sig;
     renderHome();
