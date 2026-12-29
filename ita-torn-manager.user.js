@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.11.4
+// @version      0.11.5
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -95,7 +95,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.11.4';
+  const SCRIPT_VERSION = '0.11.5';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -1155,6 +1155,7 @@
     if (document.getElementById('tac-style')) return;
     document.head.append(el('style', { id: 'tac-style', textContent: `
       .tac-badge{display:inline-block;min-width:34px;margin-right:4px;padding:0 3px;border-radius:3px;background:#2b2b2b;color:#bbb;font:bold 11px/16px Arial,sans-serif;text-align:center;vertical-align:middle}
+      .tac-badge.pin{position:absolute;right:46px;top:4px;z-index:5;margin:0;font-size:13px;line-height:20px;padding:0 6px}
       .tac-badge.low{color:#ff7a7a}.tac-badge.mid{color:#ffb454}.tac-badge.ok{color:#8fd36f}
       #${BOX_ID}{position:fixed;bottom:120px;left:6px;z-index:99999;max-width:190px;background:#222;border:1px solid #444;border-radius:6px;padding:6px 8px;color:#ddd;font:12px/1.35 Arial,sans-serif}
       #${BOX_ID} .tac-bad{color:#ff7a7a;font-weight:bold}
@@ -1194,7 +1195,20 @@
     if (!b || !b.isConnected) {
       b = el('span', { className: 'tac-badge', textContent: '…' });
       b.dataset.id = row.id;
-      row.a.parentNode.insertBefore(b, row.a);
+      // Pin the badge to the top-right of the full-width row (layout-independent); fallback: next to the link.
+      let host = row.a.parentNode;
+      let n = row.a.parentNode;
+      for (let i = 0; n && n !== document.body && i < 8; i++, n = n.parentNode) {
+        const r = n.getBoundingClientRect();
+        if (r.width >= window.innerWidth * 0.7 && r.height > 0 && r.height < 260) { host = n; break; }
+      }
+      if (host !== row.a.parentNode) {
+        if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+        b.classList.add('pin');
+        host.appendChild(b);
+      } else {
+        row.a.parentNode.insertBefore(b, row.a);
+      }
     }
     return b;
   }
