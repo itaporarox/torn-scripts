@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.11.5
+// @version      0.11.6
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -95,7 +95,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.11.5';
+  const SCRIPT_VERSION = '0.11.6';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -1155,7 +1155,7 @@
     if (document.getElementById('tac-style')) return;
     document.head.append(el('style', { id: 'tac-style', textContent: `
       .tac-badge{display:inline-block;min-width:34px;margin-right:4px;padding:0 3px;border-radius:3px;background:#2b2b2b;color:#bbb;font:bold 11px/16px Arial,sans-serif;text-align:center;vertical-align:middle}
-      .tac-badge.pin{position:absolute;right:46px;top:4px;z-index:5;margin:0;font-size:13px;line-height:20px;padding:0 6px}
+      .tac-badge{position:absolute;font-size:13px;line-height:20px;padding:0 6px;margin:0}
       .tac-badge.low{color:#ff7a7a}.tac-badge.mid{color:#ffb454}.tac-badge.ok{color:#8fd36f}
       #${BOX_ID}{position:fixed;bottom:120px;left:6px;z-index:99999;max-width:190px;background:#222;border:1px solid #444;border-radius:6px;padding:6px 8px;color:#ddd;font:12px/1.35 Arial,sans-serif}
       #${BOX_ID} .tac-bad{color:#ff7a7a;font-weight:bold}
@@ -1190,26 +1190,48 @@
     return out;
   }
 
+  // Badges live in our own overlay layer (never inside Torn's list), so they cannot alter Torn's layout.
+  const badgeRows = new Map();
+  function overlay() {
+    let o = document.getElementById('tac-overlay');
+    if (!o) {
+      o = el('div', { id: 'tac-overlay' });
+      o.style.cssText = 'position:absolute;top:0;left:0;width:0;height:0;z-index:99998;pointer-events:none';
+      document.body.appendChild(o);
+    }
+    return o;
+  }
+  function rowBox(a) {
+    let n = a;
+    for (let i = 0; n && n !== document.body && i < 8; i++, n = n.parentNode) {
+      const r = n.getBoundingClientRect();
+      if (r.width >= window.innerWidth * 0.7 && r.height > 0 && r.height < 260) return r;
+    }
+    return a.getBoundingClientRect();
+  }
+  function place(b, row) {
+    if (!row.a.isConnected) { b.style.display = 'none'; return; }
+    const r = rowBox(row.a);
+    if (!r.width && !r.height) { b.style.display = 'none'; return; }
+    b.style.display = '';
+    b.style.left = Math.round(r.right + window.scrollX - 110) + 'px';
+    b.style.top = Math.round(r.top + window.scrollY + 6) + 'px';
+  }
+  function reposition() {
+    badgeRows.forEach((row, id) => {
+      const b = document.querySelector('.tac-badge[data-id="' + id + '"]');
+      if (b) place(b, row);
+    });
+  }
   function badgeFor(row) {
     let b = document.querySelector('.tac-badge[data-id="' + row.id + '"]');
     if (!b || !b.isConnected) {
       b = el('span', { className: 'tac-badge', textContent: '…' });
       b.dataset.id = row.id;
-      // Pin the badge to the top-right of the full-width row (layout-independent); fallback: next to the link.
-      let host = row.a.parentNode;
-      let n = row.a.parentNode;
-      for (let i = 0; n && n !== document.body && i < 8; i++, n = n.parentNode) {
-        const r = n.getBoundingClientRect();
-        if (r.width >= window.innerWidth * 0.7 && r.height > 0 && r.height < 260) { host = n; break; }
-      }
-      if (host !== row.a.parentNode) {
-        if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
-        b.classList.add('pin');
-        host.appendChild(b);
-      } else {
-        row.a.parentNode.insertBefore(b, row.a);
-      }
+      overlay().appendChild(b);
     }
+    badgeRows.set(row.id, row);
+    place(b, row);
     return b;
   }
 
@@ -1343,11 +1365,13 @@
 
   let timer = null;
   const mo = new MutationObserver((muts) => {
-    if (muts.every((m) => m.target instanceof Element && (m.target.closest('#' + BOX_ID) || m.target.classList.contains('tac-badge')))) return;
+    if (muts.every((m) => m.target instanceof Element && (m.target.closest('#' + BOX_ID) || m.target.closest('#tac-overlay')))) return;
     clearTimeout(timer);
     timer = setTimeout(() => { scan(true); box(); }, 500); // redraws badges and queues API calls only; never clicks, never touches torn.com
   });
   mo.observe(document.body, { childList: true, subtree: true });
+  window.addEventListener('resize', reposition);
+  setInterval(reposition, 1000); // only moves our own overlay; no network
 
   scan(true);
   box();
