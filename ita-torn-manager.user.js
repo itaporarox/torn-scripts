@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.11.2
+// @version      0.11.3
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -95,7 +95,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.11.2';
+  const SCRIPT_VERSION = '0.11.3';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -1140,7 +1140,7 @@
   const fresh = (id) => cache[id] && Date.now() - cache[id].t < CACHE_TTL_MS;
 
   // ===== State =============================================================
-  const st = { blocked: false, msg: '', running: false, backoffUntil: 0, done: 0, total: 0 };
+  const st = { blocked: false, msg: '', running: false, backoffUntil: 0, done: 0, total: 0, rows: 0, links: 0 };
   const queue = [];                      // player ids waiting for an API answer
   const queued = new Set();
 
@@ -1156,7 +1156,7 @@
     document.head.append(el('style', { id: 'tac-style', textContent: `
       .tac-badge{display:inline-block;min-width:34px;margin-right:4px;padding:0 3px;border-radius:3px;background:#2b2b2b;color:#bbb;font:bold 11px/16px Arial,sans-serif;text-align:center;vertical-align:middle}
       .tac-badge.low{color:#ff7a7a}.tac-badge.mid{color:#ffb454}.tac-badge.ok{color:#8fd36f}
-      #${BOX_ID}{position:fixed;top:130px;left:6px;z-index:99999;max-width:210px;background:#222;border:1px solid #444;border-radius:6px;padding:6px 8px;color:#ddd;font:12px/1.35 Arial,sans-serif}
+      #${BOX_ID}{position:fixed;bottom:120px;left:6px;z-index:99999;max-width:190px;background:#222;border:1px solid #444;border-radius:6px;padding:6px 8px;color:#ddd;font:12px/1.35 Arial,sans-serif}
       #${BOX_ID} .tac-bad{color:#ff7a7a;font-weight:bold}
       #${BOX_ID} table{border-collapse:collapse;margin:4px 0;width:100%}
       #${BOX_ID} td{border:1px solid #444;padding:2px 4px;font-size:11px;vertical-align:top}
@@ -1166,25 +1166,33 @@
   }
 
   // ===== Page: find the rows being viewed ==================================
+  const EXCLUDE = '#' + BOX_ID + ', #chatRoot, #sidebarroot, header, #topHeaderBanner, [class*="sidebar"]';
+
+  // One entry per player ID found in the page's profile links (rows are not assumed to be <li>).
   function rows() {
-    const root = document.querySelector('#mainContainer') || document.body;
+    const byId = new Map();
+    document.querySelectorAll('a[href*="XID="]').forEach((a) => {
+      if (a.closest(EXCLUDE)) return;
+      const m = /[?&]XID=(\d+)/.exec(a.getAttribute('href') || '');
+      if (!m) return;
+      if (!byId.has(m[1])) byId.set(m[1], []);
+      byId.get(m[1]).push(a);
+    });
     const out = [];
-    root.querySelectorAll('li').forEach((li) => {
-      if (li.closest('#' + BOX_ID) || li.closest('#chatRoot') || li.querySelector('li')) return;
-      const a = li.querySelector('a[href*="profiles.php?XID="]');
-      if (!a) return;
-      const m = /XID=(\d+)/.exec(a.getAttribute('href') || '');
-      if (m) out.push({ li, a, id: m[1] });
+    byId.forEach((as, id) => {
+      // prefer the link that carries the name / honor banner
+      const a = as.find((x) => x.matches('a.user.name, [class*="name"]') || x.querySelector('[class*="honor"], img')) || as[0];
+      out.push({ id, a });
     });
     return out;
   }
 
   function badgeFor(row) {
-    let b = row.li.querySelector('.tac-badge');
-    if (!b) {
+    let b = document.querySelector('.tac-badge[data-id="' + row.id + '"]');
+    if (!b || !b.isConnected) {
       b = el('span', { className: 'tac-badge', textContent: '…' });
-      const nameA = row.li.querySelector('a.user.name') || row.a;
-      nameA.parentNode.insertBefore(b, nameA);
+      b.dataset.id = row.id;
+      row.a.parentNode.insertBefore(b, row.a);
     }
     return b;
   }
@@ -1293,11 +1301,12 @@
         if (!validKey(k)) { err.textContent = 'A Torn API key has exactly 16 letters/numbers.'; return; }
         if (!saveKey(k)) { err.textContent = 'Could not store the key in this browser.'; return; }
         st.blocked = false; st.msg = ''; st.backoffUntil = 0;
-        box(); scan(true);
+        scan(true); box();
       });
       b.append(table, input, err, save);
     } else {
-      b.append(el('div', { textContent: st.total ? `Avg activity: ${st.done}/${st.total} players` : 'Avg activity (min/day, ' + DAYS + 'd)' }));
+      if (!st.rows) b.append(el('div', { className: 'tac-bad', textContent: `No players found on this page (profile links: ${st.links || 0}). Send a screenshot to the developer.` }));
+      else b.append(el('div', { textContent: st.total ? `Avg activity: ${st.done}/${st.total} players` : `Avg activity (min/day, ${DAYS}d): ${st.rows} players` }));
     }
   }
 
@@ -1305,6 +1314,8 @@
   function scan(startWorker) {
     if (!isUserList()) return;
     const rs = rows();
+    st.rows = rs.length;
+    st.links = document.querySelectorAll('a[href*="XID="]').length;
     const key = validKey(getKey());
     rs.forEach((r) => {
       paint(r);
@@ -1318,10 +1329,10 @@
   const mo = new MutationObserver((muts) => {
     if (muts.every((m) => m.target instanceof Element && (m.target.closest('#' + BOX_ID) || m.target.classList.contains('tac-badge')))) return;
     clearTimeout(timer);
-    timer = setTimeout(() => { box(); scan(true); }, 500); // redraws badges and queues API calls only; never clicks, never touches torn.com
+    timer = setTimeout(() => { scan(true); box(); }, 500); // redraws badges and queues API calls only; never clicks, never touches torn.com
   });
   mo.observe(document.body, { childList: true, subtree: true });
 
-  box();
   scan(true);
+  box();
 })();
