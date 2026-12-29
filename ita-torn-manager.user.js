@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.11.3
+// @version      0.11.4
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -95,7 +95,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.11.3';
+  const SCRIPT_VERSION = '0.11.4';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -1140,7 +1140,7 @@
   const fresh = (id) => cache[id] && Date.now() - cache[id].t < CACHE_TTL_MS;
 
   // ===== State =============================================================
-  const st = { blocked: false, msg: '', running: false, backoffUntil: 0, done: 0, total: 0, rows: 0, links: 0 };
+  const st = { blocked: false, msg: '', running: false, backoffUntil: 0, done: 0, total: 0, rows: 0, links: 0, excluded: 0 };
   const queue = [];                      // player ids waiting for an API answer
   const queued = new Set();
 
@@ -1166,13 +1166,15 @@
   }
 
   // ===== Page: find the rows being viewed ==================================
-  const EXCLUDE = '#' + BOX_ID + ', #chatRoot, #sidebarroot, header, #topHeaderBanner, [class*="sidebar"]';
+  // NOTE: no [class*="sidebar"] here: Torn's own main content wrapper has "responsive-sidebar-container" in its class.
+  const EXCLUDE = '#' + BOX_ID + ', #chatRoot, #sidebarroot, #topHeaderBanner, header';
 
   // One entry per player ID found in the page's profile links (rows are not assumed to be <li>).
   function rows() {
     const byId = new Map();
+    st.excluded = 0;
     document.querySelectorAll('a[href*="XID="]').forEach((a) => {
-      if (a.closest(EXCLUDE)) return;
+      if (a.closest(EXCLUDE)) { st.excluded++; return; }
       const m = /[?&]XID=(\d+)/.exec(a.getAttribute('href') || '');
       if (!m) return;
       if (!byId.has(m[1])) byId.set(m[1], []);
@@ -1305,7 +1307,7 @@
       });
       b.append(table, input, err, save);
     } else {
-      if (!st.rows) b.append(el('div', { className: 'tac-bad', textContent: `No players found on this page (profile links: ${st.links || 0}). Send a screenshot to the developer.` }));
+      if (!st.rows) b.append(el('div', { className: 'tac-bad', textContent: `No players found on this page (profile links: ${st.links || 0}, excluded: ${st.excluded || 0}). Send a screenshot to the developer.` }));
       else b.append(el('div', { textContent: st.total ? `Avg activity: ${st.done}/${st.total} players` : `Avg activity (min/day, ${DAYS}d): ${st.rows} players` }));
     }
   }
