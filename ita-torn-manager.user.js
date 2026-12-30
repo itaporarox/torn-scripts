@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.12.2
+// @version      0.12.3
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -104,7 +104,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.12.2';
+  const SCRIPT_VERSION = '0.12.3';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -1161,7 +1161,7 @@
 
   // ===== Configuration =====================================================
   const KEY_STORAGE = 'ocsh_api_key';          // same key as the rest of Torn Manager
-  const CACHE_STORAGE = 'ocsh_activity_cache3';
+  const CACHE_STORAGE = 'ocsh_activity_cache4';
   const WINDOWS = [30, 7, 3, 1];
   const DAYS = 30;                       // averaging window
   const CACHE_TTL_MS = 12 * 3600 * 1000;
@@ -1299,8 +1299,8 @@
   // Finds "timeplayed" (seconds) in a personalstats response without relying on one exact shape; fails closed (null).
   function pickTime(j, d) {
     if (!j || typeof j !== 'object' || (d || 0) > 5) return null;
-    if (j.name === 'timeplayed' && typeof j.value === 'number') return j.value;
-    if (typeof j.timeplayed === 'number') return j.timeplayed;
+    if (j.name === 'timeplayed' && typeof j.value === 'number') return { v: j.value, t: typeof j.timestamp === 'number' ? j.timestamp : null };
+    if (typeof j.timeplayed === 'number') return { v: j.timeplayed, t: null };
     for (const k of Object.keys(j)) { const r = pickTime(j[k], (d || 0) + 1); if (r !== null) return r; }
     return null;
   }
@@ -1341,18 +1341,21 @@
         const id = queue[0];
         try {
           const now = Math.floor(Date.now() / 1000);
-          const nowV = await stat(id, now, key);
+          const nowR = await stat(id, now, key);
+          const nowV = nowR ? nowR.v : null;
           await sleep(REQUEST_GAP_MS);
           // New accounts have no history 30 days back: fall back to shorter windows (7d, 3d, 1d), only for those players.
-          let pastV = null, days = DAYS;
+          let pastV = null, days = DAYS, pastR = null;
           if (typeof nowV === 'number') {
             for (const d of WINDOWS) {
               await sleep(REQUEST_GAP_MS);
-              const v = await stat(id, now - d * 86400, key);
-              if (typeof v === 'number' && v > 0) { pastV = v; days = d; break; }
+              const r = await stat(id, now - d * 86400, key);
+              if (r && r.v > 0) { pastV = r.v; pastR = r; days = d; break; }
             }
           }
-          const ok = typeof nowV === 'number' && typeof pastV === 'number' && nowV >= pastV;
+          // Torn's history is made of snapshots: use the snapshots' own timestamps for the real elapsed time, not the requested window.
+          if (pastR && nowR && typeof pastR.t === 'number' && typeof nowR.t === 'number' && nowR.t > pastR.t) days = (nowR.t - pastR.t) / 86400;
+          const ok = typeof nowV === 'number' && typeof pastV === 'number' && nowV >= pastV && days >= 0.4;
           cache[id] = { m: ok ? (nowV - pastV) / days / 60 : null, d: days, t: Date.now() };
           if (!ok) cache[id].why = typeof nowV !== 'number' ? 'n' : 'p'; // debug: now missing / past missing / past zero / reversed
           queue.shift(); queued.delete(id); st.done++;
