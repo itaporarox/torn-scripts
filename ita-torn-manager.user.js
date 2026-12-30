@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.12.1
+// @version      0.12.2
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -27,7 +27,7 @@
  *    (only to see whether total stock is 0). It also reads GET /v2/user/refills (only whether your daily energy point refill was used).
  *    Only the resulting numbers/flags are kept in memory.
  *  - Userlist page (page.php?sid=UserList): for the players you are CURRENTLY viewing, GET /v2/user/{id}/personalstats (public data: the
- *    'time played' stat today and 30 days ago, 2 calls per player, at most one per second) to show their average minutes per day in front
+ *    'time played' stat today and 30 days ago, 2 calls per player, up to 5 for accounts younger than 30 days, at most one per second) to show their average minutes per day in front
  *    of the name. Results are cached in localStorage for 12 hours (player id -> minutes/day). It never clicks anything on the page.
  *  - No other external sites, no websockets, no cookies. Crime data from the API is kept in memory only (never stored).
  *  - The API key is stored ONLY in this browser's localStorage, is sent only to api.torn.com, never shared.
@@ -104,7 +104,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.12.1';
+  const SCRIPT_VERSION = '0.12.2';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -1161,7 +1161,8 @@
 
   // ===== Configuration =====================================================
   const KEY_STORAGE = 'ocsh_api_key';          // same key as the rest of Torn Manager
-  const CACHE_STORAGE = 'ocsh_activity_cache2';
+  const CACHE_STORAGE = 'ocsh_activity_cache3';
+  const WINDOWS = [30, 7, 3, 1];
   const DAYS = 30;                       // averaging window
   const CACHE_TTL_MS = 12 * 3600 * 1000;
   const REQUEST_GAP_MS = 1000;           // at most one API call per second
@@ -1342,10 +1343,18 @@
           const now = Math.floor(Date.now() / 1000);
           const nowV = await stat(id, now, key);
           await sleep(REQUEST_GAP_MS);
-          const pastV = await stat(id, now - DAYS * 86400, key);
-          const ok = typeof nowV === 'number' && typeof pastV === 'number' && pastV > 0 && nowV >= pastV;
-          cache[id] = { m: ok ? (nowV - pastV) / DAYS / 60 : null, t: Date.now() };
-          if (!ok) cache[id].why = typeof nowV !== 'number' ? 'n' : typeof pastV !== 'number' ? 'p' : pastV <= 0 ? 'z' : 'r'; // debug: now missing / past missing / past zero / reversed
+          // New accounts have no history 30 days back: fall back to shorter windows (7d, 3d, 1d), only for those players.
+          let pastV = null, days = DAYS;
+          if (typeof nowV === 'number') {
+            for (const d of WINDOWS) {
+              await sleep(REQUEST_GAP_MS);
+              const v = await stat(id, now - d * 86400, key);
+              if (typeof v === 'number' && v > 0) { pastV = v; days = d; break; }
+            }
+          }
+          const ok = typeof nowV === 'number' && typeof pastV === 'number' && nowV >= pastV;
+          cache[id] = { m: ok ? (nowV - pastV) / days / 60 : null, d: days, t: Date.now() };
+          if (!ok) cache[id].why = typeof nowV !== 'number' ? 'n' : 'p'; // debug: now missing / past missing / past zero / reversed
           queue.shift(); queued.delete(id); st.done++;
           saveCache();
         } catch (e) {
