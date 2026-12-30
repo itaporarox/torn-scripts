@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Stock Rotation (40-day mean reversion + profit log)
 // @namespace    itaporarox.torn
-// @version      2.2.0
+// @version      2.3.0
 // @description  40-day mean-reversion ranking for rotating Torn stocks + automatic log of your buys/sells and profit. Never buys or sells on its own.
 // @match        https://www.torn.com/page.php?sid=stocks*
 // @grant        GM_xmlhttpRequest
@@ -185,46 +185,56 @@
   // Buy detected  → cost = increase in total cost reported by the API (exact buy price).
   // Sell detected → proceeds = shares sold × price when detected × (1 − 0.1%);
   //                 cost = previous average price. If detection is late (page closed), marked "approx".
+  const LEDGER_KEY = 'ledger_v3'; // new key: older versions mixed in old lots' prices, so we start clean
+  const emptyLedger = () => ({ pos: {}, raw: {}, events: [], start: null, lastSeen: 0, lastRotation: 0, rot: null, snaps: [] });
   const L = {
-    get: () => GM_getValue('ledger', { pos: {}, events: [], start: null, lastSeen: 0, lastRotation: 0, snaps: [] }),
-    set: (l) => GM_setValue('ledger', l),
+    get: () => Object.assign(emptyLedger(), GM_getValue(LEDGER_KEY, {})),
+    set: (l) => GM_setValue(LEDGER_KEY, l),
   };
 
-  function strategyPos(h) {
-    const res = cfg.reserved, out = {};
-    for (const [acr, v] of Object.entries(h)) {
-      const r = Math.min(res[acr] || 0, v.shares), sh = v.shares - r;
-      if (sh > 0) out[acr] = { shares: sh, cost: v.cost / v.shares * sh };
+  // Rotation shares of a stock = what you own − benefit-block shares
+  const stratShares = (acr, h) => Math.max((h[acr] ? h[acr].shares : 0) - Math.min(cfg.reserved[acr] || 0, h[acr] ? h[acr].shares : 0), 0);
+
+  // Start tracking from what you have now, at today's price (zero profit, no fake trades)
+  function baseline(led, hold, prices) {
+    led.pos = {};
+    for (const acr of Object.keys(hold)) {
+      const sh = stratShares(acr, hold), pr = prices[acr] && prices[acr].price;
+      if (sh > 0 && pr) led.pos[acr] = { shares: sh, cost: sh * pr };
     }
-    return out;
+    led.raw = hold; led.lastSeen = Date.now();
+    led.start = Object.keys(led.pos).length ? (led.start || Date.now()) : null;
   }
 
+  // The ledger keeps its OWN cost for rotation shares, so old lots / benefit blocks never leak in.
+  // Buy  → cost = exact price of the new lot (from the change in the API's total cost for that stock).
+  // Sell → proceeds = shares × price when noticed × (1 − 0.1%); cost removed at the ledger's average.
   function reconcile(hold, prices) {
     const led = L.get(), now = Date.now();
-    const cur = strategyPos(hold), prev = led.pos || {};
-    if (!led.lastSeen) { // first read: just record current positions, don't invent trades
-      led.pos = cur; led.lastSeen = now; if (Object.keys(cur).length) led.start = now; L.set(led); return;
-    }
+    if (!led.lastSeen) { baseline(led, hold, prices); L.set(led); return; }
     const approx = now - led.lastSeen > 3 * POLL_MS;
-    let changed = false, bought = false;
-    for (const acr of new Set([...Object.keys(prev), ...Object.keys(cur)])) {
-      const p = prev[acr] || { shares: 0, cost: 0 }, c = cur[acr] || { shares: 0, cost: 0 };
-      const d = c.shares - p.shares;
+    let changed = false;
+    for (const acr of new Set([...Object.keys(led.pos), ...Object.keys(hold)])) {
+      const p = led.pos[acr] || { shares: 0, cost: 0 }, want = stratShares(acr, hold), d = want - p.shares;
       if (Math.abs(d) < 1) continue;
-      const price = prices[acr] && prices[acr].price;
+      const price = (prices[acr] && prices[acr].price) || 0;
       if (d > 0) {
-        const cost = Math.max(c.cost - p.cost, 0) || d * (price || 0);
-        led.events.push({ t: now, acr, type: 'buy', shares: d, price: cost / d, value: cost });
-        bought = true;
+        const rPrev = led.raw[acr] || { shares: 0, cost: 0 }, rNow = hold[acr] || { shares: 0, cost: 0 };
+        const dRaw = rNow.shares - rPrev.shares, dCost = rNow.cost - rPrev.cost;
+        const lotPrice = dRaw > 0 && dCost > 0 ? dCost / dRaw : price;
+        const cost = d * lotPrice;
+        led.events.push({ t: now, acr, type: 'buy', shares: d, price: lotPrice, value: cost });
+        led.pos[acr] = { shares: p.shares + d, cost: p.cost + cost };
       } else {
-        const sold = -d, avg = p.shares ? p.cost / p.shares : 0, proceeds = sold * (price || 0) * (1 - SELL_FEE);
-        led.events.push({ t: now, acr, type: 'sell', shares: sold, price: price || 0, value: proceeds, pnl: proceeds - sold * avg, approx });
+        const sold = -d, avg = p.shares ? p.cost / p.shares : price, proceeds = sold * price * (1 - SELL_FEE);
+        led.events.push({ t: now, acr, type: 'sell', shares: sold, price, value: proceeds, pnl: proceeds - sold * avg, approx });
+        const left = p.shares - sold;
+        if (left >= 1) led.pos[acr] = { shares: left, cost: avg * left }; else delete led.pos[acr];
       }
       changed = true;
     }
-    if (bought) led.lastRotation = now;
-    if (!led.start && Object.keys(cur).length) led.start = now;
-    led.pos = cur; led.lastSeen = now;
+    if (!led.start && Object.keys(led.pos).length) led.start = now;
+    led.raw = hold; led.lastSeen = now;
     // one snapshot per day for the chart
     const day = new Date().toISOString().slice(0, 10), st = stats(led, prices);
     const snap = { day, invested: st.invested, value: st.value, realized: st.realized };
@@ -242,8 +252,8 @@
     }
     const realized = led.events.filter((e) => e.type === 'sell').reduce((a, e) => a + (e.pnl || 0), 0);
     const unreal = value - invested, total = realized + unreal;
-    const days = led.start ? Math.max((Date.now() - led.start) / 86400000, 1 / 24) : null;
-    return { invested, value, realized, unreal, total, days, perDay: days ? total / days : null };
+    const days = led.start ? (Date.now() - led.start) / 86400000 : null;
+    return { invested, value, realized, unreal, total, days, perDay: days && days >= 1 ? total / days : null };
   }
 
   function exportCSV() {
@@ -310,23 +320,31 @@
   function plan() {
     const k = cfg.k, led = L.get(), pos = led.pos || {};
     const px = (a) => prices[a] && prices[a].price;
-    const top = ranking.slice(0, k), topSet = new Set(top.map((r) => r.acr));
     let value = 0; for (const [a, p] of Object.entries(pos)) value += p.shares * (px(a) || 0);
-    // money the rotation should hold = your budget + everything it has earned (realized + unrealized),
-    // so sale proceeds are fully reinvested on rotation day. Without a budget, fall back to current value.
-    const total = cfg.budget ? Math.max(cfg.budget + stats(led, prices).total, 0) : value;
-    const per = total / k;                                    // target value per stock
     const held = Object.keys(pos);
     const daysSince = led.lastRotation ? (Date.now() - led.lastRotation) / 86400000 : Infinity;
-    const due = !held.length || daysSince >= ROTATE_DAYS;
-    const sells = due ? held.filter((a) => !topSet.has(a)).map((a) => ({
-      type: 'sell', acr: a, name: prices[a] && prices[a].name, shares: Math.floor(pos[a].shares), price: px(a) || 0,
-    })) : [];
-    const buys = due ? top.map((r) => {
-      const have = (pos[r.acr] ? pos[r.acr].shares : 0) * r.price;
-      return { type: 'buy', acr: r.acr, name: r.name, shares: Math.floor(Math.max(0, per - have) / r.price), price: r.price };
-    }).filter((b) => b.shares > 0 && b.shares * b.price > per * 0.02) : [];
-    return { pos, value, total, per, daysSince, due, sells, buys, held };
+    // A rotation stays OPEN (same targets, same amount per stock) until every buy/sell is done.
+    if (!led.rot && (!held.length || daysSince >= ROTATE_DAYS) && ranking.length && (cfg.budget || held.length)) {
+      // money for the rotation = budget + everything earned so far; without a budget, current value
+      const total = cfg.budget ? Math.max(cfg.budget + stats(led, prices).total, 0) : value;
+      led.rot = { targets: ranking.slice(0, k).map((r) => r.acr), per: total / k, openedAt: Date.now() };
+      L.set(led);
+    }
+    const rot = led.rot;
+    let sells = [], buys = [];
+    if (rot) {
+      const tset = new Set(rot.targets);
+      sells = held.filter((a) => !tset.has(a)).map((a) => ({ type: 'sell', acr: a, name: prices[a] && prices[a].name, shares: Math.floor(pos[a].shares), price: px(a) || 0 }));
+      buys = rot.targets.map((a) => {
+        const pr = px(a) || 0, have = (pos[a] ? pos[a].shares : 0) * pr;
+        return { type: 'buy', acr: a, name: prices[a] && prices[a].name, shares: pr ? Math.floor(Math.max(0, rot.per - have) / pr) : 0, price: pr };
+      }).filter((b) => b.shares > 0 && b.shares * b.price > rot.per * 0.02);
+      if (!sells.length && !buys.length) { // everything done → close the rotation, start the 5-day clock
+        led.rot = null; led.lastRotation = Date.now(); L.set(led);
+        return plan();
+      }
+    }
+    return { pos, value, per: rot ? rot.per : null, daysSince, sells, buys, held };
   }
 
   function renderAll() {
@@ -340,7 +358,7 @@
           <button class="go" data-i="${i}">Go ›</button></div>`;
       const all = [...p.sells, ...p.buys];
       html = `<div class="banner"><b>${p.held.length ? 'Rotation day' : 'Start the rotation'}</b>${p.sells.length ? ' — sell first, then buy' : ''}
-        <span class="mut"> · ${money(p.per)} per stock</span>${all.map(card).join('')}</div>`;
+        <span class="mut"> · ${money(p.per)} per stock · don't buy anything else meanwhile</span>${all.map(card).join('')}</div>`;
       state.actions = all;
     } else {
       const rows = p.held.map((a) => {
@@ -357,7 +375,7 @@
     const st = stats(led, prices);
     $('#tsr-kpis').innerHTML = led.start ? `
         <span class="kpi">Total profit<b class="${cls(st.total)}">${money(st.total)}</b></span>
-        <span class="kpi">Avg/day<b class="${cls(st.perDay)}">${money(st.perDay)}</b></span>
+        <span class="kpi">Avg/day<b class="${st.perDay == null ? 'mut' : cls(st.perDay)}">${st.perDay == null ? 'after day 1' : money(st.perDay)}</b></span>
         <span class="kpi">PI equivalent<b class="mut">${money(st.invested * PI_RATE)}/day</b></span>`
       : (cfg.apiKey ? '' : '<div class="mut">Add your key in ⚙ so the script can log your profit automatically.</div>');
 
@@ -471,7 +489,7 @@
     $('#tsr-csv').onclick = exportCSV;
     $('#tsr-reset').onclick = () => {
       if (!confirm('Delete all trade and profit history? This cannot be undone.')) return;
-      GM_setValue('ledger', { pos: holdings ? strategyPos(holdings) : {}, events: [], start: null, lastSeen: Date.now(), lastRotation: 0, snaps: [] });
+      const led = emptyLedger(); if (holdings) baseline(led, holdings, prices); L.set(led);
       renderAll();
     };
   }
@@ -547,7 +565,7 @@
         const m = line.trim().toUpperCase().match(/^([A-Z]{3,4})\s*:\s*(\d+)$/); if (m) res[m[1]] = +m[2];
       }
       GM_setValue('reserved', res);
-      const led = L.get(); if (holdings) { led.pos = strategyPos(holdings); if (!Object.keys(led.pos).length) led.start = null; L.set(led); } // avoids fake trades
+      const led = L.get(); if (holdings) { baseline(led, holdings, prices); L.set(led); } // re-baseline, avoids fake trades
       setStatus('Benefit blocks saved.'); renderAll();
     };
     $('#tsr-res-now').onclick = () => {
@@ -555,7 +573,7 @@
       const res = {}; for (const [a, v] of Object.entries(holdings)) res[a] = v.shares;
       GM_setValue('reserved', res);
       $('#tsr-res').value = Object.entries(res).map(([a, n]) => `${a}:${n}`).join('\n');
-      const led = L.get(); led.pos = {}; led.start = null; L.set(led);
+      const led = L.get(); baseline(led, holdings, prices); led.rot = null; L.set(led);
       setStatus('Everything you own now is marked as benefit blocks. Rotation starts from zero.'); renderAll();
     };
   }
