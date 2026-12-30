@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.11.6
+// @version      0.12.1
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -31,7 +31,8 @@
  *    of the name. Results are cached in localStorage for 12 hours (player id -> minutes/day). It never clicks anything on the page.
  *  - No other external sites, no websockets, no cookies. Crime data from the API is kept in memory only (never stored).
  *  - The API key is stored ONLY in this browser's localStorage, is sent only to api.torn.com, never shared.
- *  - Key access level needed: Minimal (a key with faction API access / organized crimes).
+ *  - Key access level needed: Limited for the Private Island and stock dividend alerts (GET /v2/user/properties, /v2/user/stocks, plus public
+ *    /v2/torn/stocks to identify EVL); Minimal is enough for everything else (a key with faction API access / organized crimes).
  *  - With a working key the script also looks at crimes in Planning finishing within DEMAND_WINDOW_H hours
  *    (same API call, nothing extra) to decide which tier needs more crimes. Without a key the fixed quotas are used.
  *  - Everything else only reads the page you are currently viewing (factions.php, Crimes > Recruiting).
@@ -40,7 +41,7 @@
  *  | Data Sharing          | Nobody                                                         |
  *  | Purpose of Use        | Other: show the user which members are below OC requirements   |
  *  | Key Storage & Sharing | Stored locally in your browser / Not shared                    |
- *  | Key Access Level      | Minimal (faction API access)                                   |
+ *  | Key Access Level      | Limited (Minimal works, but PI/dividend alerts stay off)       |
  *
  * HOW IT STAYS INSIDE THE TORN SCRIPTING RULES
  *  - One press of the panel button = exactly ONE click on ONE native element
@@ -85,6 +86,14 @@
   const REQUIRED_PASS_RATE = { 1: null, 2: null, 3: 65, 4: 65, 5: 65, 6: 65, 7: 65, 8: 60 };
   const EXTRA_REFRESH_MS = 900000;   // home-only extras (trains, inactive members): at most one round per 15 minutes
   const TRAINS_ALERT = 20;           // director alert when company trains >= this (assumes +1 train/day, so 20 means >20 soon)
+  const PI_EXPIRY_DAYS = 2;        // alert when a rented Private Island has this many days (or fewer) left
+  const EVL_FALLBACK_ID = 27;      // used only if /torn/stocks can't be read
+  function findStockId(j, acr, d) {
+    if (!j || typeof j !== 'object' || d > 5) return null;
+    if (j.acronym === acr && typeof j.id === 'number') return j.id;
+    for (const k of Object.keys(j)) { const r = findStockId(j[k], acr, d + 1); if (r !== null) return r; }
+    return null;
+  }
   const REFILL_TRUE_MEANS_USED = true; // /user/refills booleans are undocumented; assumed true = already used today (flip if the alert looks inverted)
   const INACTIVE_SECONDS = 86400;    // member alert when last action is 1 day or older
   const API_REFRESH_MS = 300000;     // at most one automatic call per 5 minutes
@@ -95,7 +104,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.11.6';
+  const SCRIPT_VERSION = '0.12.1';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -546,7 +555,7 @@
                 lastTry: 0, backoffUntil: 0, truncated: false, warnOpen: false, keyOpen: false,
                 names: {}, namesAt: 0, demand: null, pageData: null };
   // Home-page extras (api.torn.com only): company trains (only if the key owner is a director) and members inactive 1d+.
-  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
+  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, evlId: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
 
   function getKey() { try { return localStorage.getItem(KEY_STORAGE) || ''; } catch (e) { return ''; } }
   function saveKey(k) { try { localStorage.setItem(KEY_STORAGE, k); return true; } catch (e) { return false; } }
@@ -727,6 +736,43 @@
           }
         } catch (e) { console.warn('[OC Spawn Helper] refills request failed', e); }
       }
+      // Private Island: not rented out, or rent ending within PI_EXPIRY_DAYS (/v2/user/properties, Limited key for "status").
+      if (!extra.blocked && !extra.propsOff && Date.now() >= extra.backoffUntil) {
+        try {
+          const res = await fetch('https://api.torn.com/v2/user/properties?striptags=true&key=' + encodeURIComponent(key));
+          const json = await res.json();
+          if (json && json.error) {
+            stopOn(json.error);
+            if (![5, 2, 10, 13, 18].includes(json.error.code)) extra.propsOff = true; // e.g. key level too low: skip quietly
+          } else if (json && Array.isArray(json.properties)) {
+            const pis = json.properties.filter((p) => p && /private island/i.test(JSON.stringify(p.property || '')));
+            extra.piUnrented = pis.filter((p) => p.status === 'for_rent').length;
+            extra.piExpiring = pis.filter((p) => p.status === 'rented' && typeof p.rental_period_remaining === 'number' && p.rental_period_remaining <= PI_EXPIRY_DAYS).length;
+          }
+        } catch (e) { console.warn('[Ita Manager] properties request failed', e); }
+      }
+      // Stock dividends ready to collect (/v2/user/stocks -> stocks[].bonus.available), except EVL.
+      if (!extra.blocked && !extra.divOff && Date.now() >= extra.backoffUntil) {
+        try {
+          if (extra.evlId === null) {
+            extra.evlId = EVL_FALLBACK_ID;
+            const rt = await fetch('https://api.torn.com/v2/torn/stocks?key=' + encodeURIComponent(key));
+            const jt = await rt.json();
+            if (jt && jt.error) stopOn(jt.error);
+            else { const f = findStockId(jt, 'EVL', 0); if (f !== null) extra.evlId = f; }
+          }
+          if (!extra.blocked && Date.now() >= extra.backoffUntil) {
+            const res = await fetch('https://api.torn.com/v2/user/stocks?key=' + encodeURIComponent(key));
+            const json = await res.json();
+            if (json && json.error) {
+              stopOn(json.error);
+              if (![5, 2, 10, 13, 18].includes(json.error.code)) extra.divOff = true;
+            } else if (json && Array.isArray(json.stocks)) {
+              extra.divCount = json.stocks.filter((s2) => s2 && s2.bonus && s2.bonus.available === true && s2.id !== extra.evlId).length;
+            }
+          }
+        } catch (e) { console.warn('[Ita Manager] stocks request failed', e); }
+      }
       if (!extra.blocked && !extra.trainsOff && Date.now() >= extra.backoffUntil) {
         try {
           const res = await fetch('https://api.torn.com/v2/company/profile?striptags=true&key=' + encodeURIComponent(key));
@@ -762,7 +808,7 @@
       ['Data Sharing', 'Nobody'],
       ['Purpose of Use', 'Other: OC spawn suggestions, faction/company alerts and average activity on the userlist'],
       ['Key Storage & Sharing', 'Stored locally in your browser / Not shared'],
-      ['Key Access Level', 'Minimal (faction API access). Home alerts also read faction members, your own daily refill status and, for a director, your own company profile (trains) and stock. Userlist averages only need public data.'],
+      ['Key Access Level', 'Minimal (faction API access). Home alerts also read faction members, your own daily refill status, your own properties (Private Island rent status), your own stocks (dividend ready) and, for a director, your own company profile (trains) and stock. Properties/stocks need a Limited key; without it those two alerts stay off. Userlist averages only need public data.'],
     ];
     const table = el('table', { className: 'ocsh-tos' }, rows.map((r) => el('tr', {}, [el('td', { textContent: r[0] }), el('td', { textContent: r[1] })])));
     const input = el('input', { type: 'password', className: 'ocsh-key', placeholder: '16-character API key', autocomplete: 'off' });
@@ -808,7 +854,7 @@
       footer.append(link('Remove key', () => {
         removeKey();
         Object.assign(api, { status: 'nokey', flagged: [], checked: 0, updatedAt: 0, msg: '', blocked: false, backoffUntil: 0, lastTry: 0, names: {}, namesAt: 0, demand: null, pageData: null });
-        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, lastTry: 0, backoffUntil: 0, blocked: false });
+        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, lastTry: 0, backoffUntil: 0, blocked: false });
         redraw();
       }));
       wrap.append(footer);
@@ -966,7 +1012,7 @@
   // What to show on the home page: only YES/NO signals (details are on the OC page).
   function homeAlerts() {
     const out = { spawn: false, flagged: api.status === 'ok' ? api.flagged.length : 0,
-                  inactive: extra.inactive || 0, stockEmpty: extra.stockEmpty === true, refill: extra.refillUnused === true, trains: (typeof extra.trains === 'number' && extra.trains >= TRAINS_ALERT) ? extra.trains : 0 };
+                  inactive: extra.inactive || 0, stockEmpty: extra.stockEmpty === true, refill: extra.refillUnused === true, piUnrented: extra.piUnrented || 0, piExpiring: extra.piExpiring || 0, div: extra.divCount || 0, trains: (typeof extra.trains === 'number' && extra.trains >= TRAINS_ALERT) ? extra.trains : 0 };
     if (api.status !== 'ok' || !api.pageData || !api.demand) return out;
     const st = readStoredScopes();
     const ev = evaluateDemand(api.pageData, st ? st.n : null);
@@ -978,7 +1024,7 @@
     if (!validKey(getKey())) return false;                 // opt-in: nothing on the home page without a key
     if (api.status === 'error' && api.blocked) return true; // key problem the user must fix
     const a = homeAlerts();
-    return a.spawn || a.flagged > 0 || a.inactive > 0 || a.trains > 0 || a.stockEmpty || a.refill;
+    return a.spawn || a.flagged > 0 || a.inactive > 0 || a.trains > 0 || a.stockEmpty || a.refill || a.piUnrented > 0 || a.piExpiring > 0 || a.div > 0;
   }
 
   function renderHome() {
@@ -1001,6 +1047,9 @@
       if (a.flagged > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.flagged} member${a.flagged === 1 ? '' : 's'} under reqs` }));
       if (a.trains > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.trains} trains (use them)` }));
       if (a.refill) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Energy refill not used today' }));
+      if (a.piUnrented > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Private Island not rented' }));
+      if (a.piExpiring > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ Private Island rent ends in ${PI_EXPIRY_DAYS}d or less` }));
+      if (a.div > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.div} stock dividend${a.div === 1 ? '' : 's'} to collect` }));
       if (a.stockEmpty) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Company stock is 0' }));
       if (a.inactive > 0) {
         const tog = el('button', { type: 'button', className: 'ocsh-warn ocsh-h-tog', textContent: `⚠ ${a.inactive} member${a.inactive === 1 ? '' : 's'} inactive 1d+ ${home.inactiveOpen ? '▾' : '▸'}` });
@@ -1030,7 +1079,7 @@
     fetchMembers(false); // gated: valid key only, at most once per API_REFRESH_MS (api.torn.com only)
     fetchExtras();       // gated: home only, at most once per EXTRA_REFRESH_MS (api.torn.com only)
     const sc = readStoredScopes();
-    const sig = JSON.stringify([api.status, api.updatedAt, api.msg, api.blocked, api.flagged.length, extra.inactive, extra.trains, extra.stockEmpty, extra.refillUnused, home.inactiveOpen, Object.keys(api.names).length, upd.latest, sc && sc.n, validKey(getKey())]);
+    const sig = JSON.stringify([api.status, api.updatedAt, api.msg, api.blocked, api.flagged.length, extra.inactive, extra.trains, extra.stockEmpty, extra.refillUnused, extra.piUnrented, extra.piExpiring, extra.divCount, home.inactiveOpen, Object.keys(api.names).length, upd.latest, sc && sc.n, validKey(getKey())]);
     if (sig === home.sig) return;
     home.sig = sig;
     renderHome();
@@ -1112,7 +1161,7 @@
 
   // ===== Configuration =====================================================
   const KEY_STORAGE = 'ocsh_api_key';          // same key as the rest of Torn Manager
-  const CACHE_STORAGE = 'ocsh_activity_cache';
+  const CACHE_STORAGE = 'ocsh_activity_cache2';
   const DAYS = 30;                       // averaging window
   const CACHE_TTL_MS = 12 * 3600 * 1000;
   const REQUEST_GAP_MS = 1000;           // at most one API call per second
@@ -1214,8 +1263,8 @@
     const r = rowBox(row.a);
     if (!r.width && !r.height) { b.style.display = 'none'; return; }
     b.style.display = '';
-    b.style.left = Math.round(r.right + window.scrollX - 110) + 'px';
-    b.style.top = Math.round(r.top + window.scrollY + 6) + 'px';
+    b.style.left = Math.round(r.left + window.scrollX + 6) + 'px';   // under the status dot: free space, never covers names
+    b.style.top = Math.round(r.bottom + window.scrollY - 24) + 'px';
   }
   function reposition() {
     badgeRows.forEach((row, id) => {
@@ -1240,7 +1289,7 @@
     const c = cache[row.id];
     b.classList.remove('low', 'mid', 'ok');
     if (!c) { b.textContent = '…'; return; }
-    if (c.m === null) { b.textContent = '—'; return; }
+    if (c.m === null) { b.textContent = '—' + (c.why || ''); return; }
     b.textContent = Math.round(c.m) + 'm';
     b.classList.add(c.m < LOW_MIN ? 'low' : c.m < OK_MIN ? 'mid' : 'ok');
   }
@@ -1296,12 +1345,13 @@
           const pastV = await stat(id, now - DAYS * 86400, key);
           const ok = typeof nowV === 'number' && typeof pastV === 'number' && pastV > 0 && nowV >= pastV;
           cache[id] = { m: ok ? (nowV - pastV) / DAYS / 60 : null, t: Date.now() };
+          if (!ok) cache[id].why = typeof nowV !== 'number' ? 'n' : typeof pastV !== 'number' ? 'p' : pastV <= 0 ? 'z' : 'r'; // debug: now missing / past missing / past zero / reversed
           queue.shift(); queued.delete(id); st.done++;
           saveCache();
         } catch (e) {
           if (e instanceof ApiStop) {
             const r = onApiError(e.code);
-            if (r === 'skip') { cache[id] = { m: null, t: Date.now() }; queue.shift(); queued.delete(id); st.done++; saveCache(); }
+            if (r === 'skip') { cache[id] = { m: null, t: Date.now(), why: 'e' + e.code }; queue.shift(); queued.delete(id); st.done++; saveCache(); }
           } else {
             console.warn('[Activity Average] request failed', e);
             await sleep(5000); // network problem: try again later
