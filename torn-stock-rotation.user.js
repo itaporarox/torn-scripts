@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Stock Rotation (40-day mean reversion + profit log)
 // @namespace    itaporarox.torn
-// @version      2.1.0
+// @version      2.2.0
 // @description  40-day mean-reversion ranking for rotating Torn stocks + automatic log of your buys/sells and profit. Never buys or sells on its own.
 // @match        https://www.torn.com/page.php?sid=stocks*
 // @grant        GM_xmlhttpRequest
@@ -45,6 +45,7 @@
   const cfg = {
     get k() { return GM_getValue('k', 3); },
     get apiKey() { return GM_getValue('apiKey', ''); },
+    get budget() { return GM_getValue('budget', 0); },            // total $ for the rotation
     get reserved() { return GM_getValue('reserved', {}); },   // { ACR: benefit-block shares (excluded) }
   };
 
@@ -67,6 +68,8 @@
     #tsr .tag{border-radius:3px;padding:1px 5px;font-weight:bold}
     #tsr .buy{background:#1f4d1f;color:#9f9}#tsr .sell{background:#5a1f1f;color:#f99}#tsr .keep{background:#333;color:#ccc}
     #tsr .banner{padding:6px;border-radius:4px;margin:6px 0;background:#2a2a10;border:1px solid #665}
+    #tsr .act{margin-top:6px;padding:5px 0;border-top:1px solid #444;display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+    #tsr .act .go{margin-left:auto;background:#2d5a2d;border-color:#4a8a4a;font-weight:bold}
     #tsr .kpi{display:inline-block;margin:0 14px 6px 0}#tsr .kpi b{display:block;font-size:14px;color:#fff}
   `);
 
@@ -262,12 +265,15 @@
       <button id="tsr-run">Refresh ranking</button>
       <button data-box="tsr-cfg">⚙ Config</button>
       <button data-box="tsr-hist">📒 History</button>
+      <button data-box="tsr-rank">Full ranking</button>
       <button data-box="tsr-tos">Terms / ToS</button>
       <div id="tsr-status" class="mut">Loading…</div>
 
       <div id="tsr-cfg" class="box">
         <div>Torn API key (Limited): <input id="tsr-key" type="password" placeholder="16 characters" style="width:150px">
           <button id="tsr-key-save">Save</button><button id="tsr-key-del">Delete</button></div>
+        <div>Rotation budget: <input id="tsr-budget" placeholder="e.g. 5b, 750m" style="width:110px"> <button id="tsr-budget-save">Save</button><button id="tsr-budget-wallet">Use wallet</button>
+          <span class="mut">Total money for the rotation. Profit is added automatically.</span></div>
         <div>Stocks to hold (K): <input id="tsr-k" type="number" min="1" max="10" style="width:50px"> <button id="tsr-k-save">Save</button>
           <span class="mut">3 earned the most in testing; 5 is more diversified.</span></div>
         <div style="margin-top:6px"><b>Benefit blocks (excluded)</b> — format <code>ACRONYM:shares</code>, one per line:<br>
@@ -291,59 +297,153 @@
 
       <div id="tsr-banner"></div>
       <div id="tsr-kpis"></div>
-      <div id="tsr-rank" class="wrap"></div>
+      <div id="tsr-rank" class="box wrap"></div>
       <div id="tsr-hist" class="box"></div>
       <div class="mut" style="margin-top:4px">Dev = how far below/above its ${N_DAYS}-day mean the price is (in standard deviations).
         Rotate every ${ROTATE_DAYS} days: hold the K with the lowest Dev. Past simulation ≠ guarantee.</div>`;
   }
 
   let prices = {}, ranking = [], holdings = null;
+  const state = { actions: [] };
+
+  // ───────────── Action plan (what to do now, with exact share counts) ─────────────
+  function plan() {
+    const k = cfg.k, led = L.get(), pos = led.pos || {};
+    const px = (a) => prices[a] && prices[a].price;
+    const top = ranking.slice(0, k), topSet = new Set(top.map((r) => r.acr));
+    let value = 0; for (const [a, p] of Object.entries(pos)) value += p.shares * (px(a) || 0);
+    // money the rotation should hold = your budget + everything it has earned (realized + unrealized),
+    // so sale proceeds are fully reinvested on rotation day. Without a budget, fall back to current value.
+    const total = cfg.budget ? Math.max(cfg.budget + stats(led, prices).total, 0) : value;
+    const per = total / k;                                    // target value per stock
+    const held = Object.keys(pos);
+    const daysSince = led.lastRotation ? (Date.now() - led.lastRotation) / 86400000 : Infinity;
+    const due = !held.length || daysSince >= ROTATE_DAYS;
+    const sells = due ? held.filter((a) => !topSet.has(a)).map((a) => ({
+      type: 'sell', acr: a, name: prices[a] && prices[a].name, shares: Math.floor(pos[a].shares), price: px(a) || 0,
+    })) : [];
+    const buys = due ? top.map((r) => {
+      const have = (pos[r.acr] ? pos[r.acr].shares : 0) * r.price;
+      return { type: 'buy', acr: r.acr, name: r.name, shares: Math.floor(Math.max(0, per - have) / r.price), price: r.price };
+    }).filter((b) => b.shares > 0 && b.shares * b.price > per * 0.02) : [];
+    return { pos, value, total, per, daysSince, due, sells, buys, held };
+  }
 
   function renderAll() {
-    const k = cfg.k, led = L.get(), pos = led.pos || {};
-    const top = new Set(ranking.slice(0, k).map((r) => r.acr));
-    const held = Object.keys(pos);
+    const led = L.get(), p = plan(), px = (a) => prices[a] && prices[a].price;
+    let html = '';
+    if (!cfg.budget && !p.held.length) {
+      html = `<div class="banner">Set your <b>rotation budget</b> in ⚙ Config (e.g. <code>5b</code>) to get exact amounts.</div>`;
+    } else if (p.sells.length || p.buys.length) {
+      const card = (a, i) => `<div class="act"><span class="tag ${a.type}">${a.type === 'buy' ? 'BUY' : 'SELL'}</span>
+          <b>${a.acr}</b> · <b>${fmt(a.shares, 0)}</b> shares <span class="mut">≈ ${money(a.shares * a.price)} @ $${fmt(a.price)}</span>
+          <button class="go" data-i="${i}">Go ›</button></div>`;
+      const all = [...p.sells, ...p.buys];
+      html = `<div class="banner"><b>${p.held.length ? 'Rotation day' : 'Start the rotation'}</b>${p.sells.length ? ' — sell first, then buy' : ''}
+        <span class="mut"> · ${money(p.per)} per stock</span>${all.map(card).join('')}</div>`;
+      state.actions = all;
+    } else {
+      const rows = p.held.map((a) => {
+        const s = p.pos[a], pl = s.cost ? (s.shares * (px(a) || 0) * (1 - SELL_FEE)) / s.cost - 1 : null;
+        return `<b>${a}</b> ${pl != null ? `<span class="${cls(pl)}">${pl >= 0 ? '+' : ''}${fmt(pl * 100, 2)}%</span>` : ''}`;
+      }).join(' · ');
+      html = `<div class="banner">Nothing to do. Next rotation in <b>${fmt(Math.max(ROTATE_DAYS - p.daysSince, 0), 1)} days</b>.<br>Holding: ${rows}</div>`;
+      state.actions = [];
+    }
+    $('#tsr-banner').innerHTML = html;
+    document.querySelectorAll('#tsr .go').forEach((b) => b.onclick = () => goTo(state.actions[+b.dataset.i]));
 
-    // Rotation banner
-    const daysSince = led.lastRotation ? (Date.now() - led.lastRotation) / 86400000 : Infinity;
-    const toSell = held.filter((a) => !top.has(a)), toBuy = [...top].filter((a) => !pos[a]);
-    let b = '';
-    if (!held.length) b = `No rotation positions yet. To start: buy equal amounts of <b>${[...top].join(', ')}</b>.`;
-    else if (daysSince >= ROTATE_DAYS && (toSell.length || toBuy.length)) b = `<b>Rotation day.</b> Sell: <b>${toSell.join(', ') || '—'}</b> · Buy: <b>${toBuy.join(', ') || '—'}</b>`;
-    else if (daysSince < ROTATE_DAYS) b = `Next rotation in <b>${fmt(ROTATE_DAYS - daysSince, 1)} days</b>. Nothing to do now.`;
-    else b = 'Rotation day, but you already hold the top stocks — nothing to swap.';
-    $('#tsr-banner').innerHTML = `<div class="banner">${b}</div>`;
-
-    // KPIs
+    // KPIs (compact)
     const st = stats(led, prices);
-    if (led.start) {
-      const pi = st.invested * PI_RATE;
-      $('#tsr-kpis').innerHTML = `
-        <span class="kpi">Invested in rotation<b>${money(st.invested)}</b></span>
-        <span class="kpi">Realized profit<b class="${cls(st.realized)}">${money(st.realized)}</b></span>
-        <span class="kpi">Unrealized<b class="${cls(st.unreal)}">${money(st.unreal)}</b></span>
+    $('#tsr-kpis').innerHTML = led.start ? `
         <span class="kpi">Total profit<b class="${cls(st.total)}">${money(st.total)}</b></span>
-        <span class="kpi">Avg/day (${fmt(st.days, 1)}d)<b class="${cls(st.perDay)}">${money(st.perDay)}</b></span>
-        <span class="kpi">PI equivalent<b class="mut">${money(pi)}/dia</b></span>`;
-    } else $('#tsr-kpis').innerHTML = cfg.apiKey ? '' : '<div class="mut">Add your key in ⚙ so the script can log your profit automatically.</div>';
+        <span class="kpi">Avg/day<b class="${cls(st.perDay)}">${money(st.perDay)}</b></span>
+        <span class="kpi">PI equivalent<b class="mut">${money(st.invested * PI_RATE)}/day</b></span>`
+      : (cfg.apiKey ? '' : '<div class="mut">Add your key in ⚙ so the script can log your profit automatically.</div>');
 
-    // Ranking
-    const each = st.invested > 0 ? (st.value / k) : null;
-    const rows = ranking.map((r, i) => {
-      const inTop = i < k, mine = pos[r.acr];
-      let act = '<span class="mut">—</span>';
-      if (inTop && mine) act = '<span class="tag keep">HOLD</span>';
-      else if (inTop) act = '<span class="tag buy">BUY</span>';
-      else if (mine) act = '<span class="tag sell">SELL</span>';
-      const tgt = inTop && !mine && each ? `${fmt(Math.floor(each / r.price), 0)} sh.` : '';
-      return `<tr class="${inTop ? 'top' : ''}"><td><b>${i + 1}. ${r.acr}</b> <span class="mut">${r.name || ''}</span></td>
+    // Full ranking (hidden by default)
+    const k = cfg.k;
+    const rows = ranking.map((r, i) => `<tr class="${i < k ? 'top' : ''}"><td><b>${i + 1}. ${r.acr}</b></td>
         <td>$${fmt(r.price)}</td><td class="${cls(-r.z)}">${fmt(r.z, 2)}</td>
-        <td class="${cls(r.vsMean)}">${r.vsMean >= 0 ? '+' : ''}${fmt(r.vsMean * 100, 1)}%</td>
-        <td>${mine ? fmt(mine.shares, 0) : ''}</td><td>${act} ${tgt ? `<span class="mut">${tgt}</span>` : ''}</td></tr>`;
-    }).join('');
-    $('#tsr-rank').innerHTML = `<table class="t"><thead><tr><th>Stock (lowest Dev first)</th><th>Price</th><th>Dev</th><th>vs 40d mean</th><th>Yours (rotation)</th><th>Action</th></tr></thead><tbody>${rows}</tbody></table>`;
+        <td class="${cls(r.vsMean)}">${r.vsMean >= 0 ? '+' : ''}${fmt(r.vsMean * 100, 1)}%</td></tr>`).join('');
+    $('#tsr-rank').innerHTML = `<table class="t"><thead><tr><th>Stock</th><th>Price</th><th>Dev</th><th>vs 40d mean</th></tr></thead><tbody>${rows}</tbody></table>`;
 
     renderHistory(led, st);
+  }
+
+  // ───────────── "Go" button: find the stock on the page and fill the amount ─────────────
+  // Rules: one user click → at most ONE click on a page element (opening that stock's panel).
+  // Filling the input is just editing a text field (no network). You press Buy/Sell yourself.
+  function findRow(acr, name) {
+    const root = document.querySelector('#stockmarketroot') || document.body;
+    const A = acr.toUpperCase();
+    const isRow = (el) => {
+      const img = el.querySelector('img');
+      const meta = img ? `${img.getAttribute('src') || ''} ${img.getAttribute('alt') || ''} ${img.getAttribute('title') || ''}`.toUpperCase() : '';
+      return meta.includes('/' + A + '.') || meta.includes(' ' + A) || meta.trim() === A || (name && (el.textContent || '').includes(name));
+    };
+    for (const ul of root.querySelectorAll('ul[class*="stock___"], ul[class*="stock_"]')) if (isRow(ul)) return ul;
+    // fallback: smallest <ul> that contains the stock
+    let best = null;
+    for (const ul of root.querySelectorAll('ul')) {
+      if (ul.closest('#tsr') || !isRow(ul)) continue;
+      if (!best || ul.querySelectorAll('*').length < best.querySelectorAll('*').length) best = ul;
+    }
+    return best;
+  }
+
+  function setNativeValue(el, v) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    setter.call(el, String(v));
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+
+  // The input that sits next to a "Buy"/"Sell" button inside this stock's area
+  function findInput(scope, kind) {
+    const btns = [...scope.querySelectorAll('button, a, span, div, input[type="button"], input[type="submit"]')]
+      .filter((b) => !b.closest('#tsr') && (b.children.length === 0 || b.tagName === 'BUTTON') && ((b.value || b.textContent || '').trim().toLowerCase() === kind));
+    for (const b of btns) {
+      let p = b.parentElement;
+      for (let i = 0; i < 5 && p; i++, p = p.parentElement) {
+        const inp = [...p.querySelectorAll('input')].find((x) => !['hidden', 'button', 'submit', 'checkbox', 'radio'].includes(x.type) && x.offsetParent !== null);
+        if (inp) return inp;
+      }
+    }
+    return null;
+  }
+
+  function fallbackCopy(a, why) {
+    try { navigator.clipboard.writeText(String(a.shares)); } catch (e) { /* ignore */ }
+    setStatus(`${why} — ${fmt(a.shares, 0)} copied to clipboard, paste it in the ${a.type} box.`);
+  }
+
+  function goTo(a) {
+    if (!a) return;
+    const row = findRow(a.acr, a.name);
+    if (!row) { ERR('Row not found for', a.acr); return fallbackCopy(a, `Couldn't find ${a.acr} on the page`); }
+    row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    row.style.outline = '2px solid #5fd35f'; setTimeout(() => { row.style.outline = ''; }, 5000);
+    const scope = row.parentElement || row;
+    const fill = (inp) => {
+      setNativeValue(inp, a.shares);
+      inp.scrollIntoView({ behavior: 'smooth', block: 'center' }); inp.focus();
+      setStatus(`${a.type === 'buy' ? 'Buy' : 'Sell'} ${fmt(a.shares, 0)} ${a.acr} filled in — check it and press ${a.type === 'buy' ? 'Buy' : 'Sell'} yourself.`);
+    };
+    const now = findInput(scope, a.type);
+    if (now) return fill(now);
+    // Open the stock's panel with ONE click (the "owned" column opens buy/sell on the stocks page)
+    const opener = row.querySelector('li[class*="stockOwned"]') || row.querySelector('li[class*="Owned"]') || row.querySelector('li') || row;
+    opener.click();
+    const obs = new MutationObserver(() => { const i = findInput(scope, a.type); if (i) { obs.disconnect(); clearTimeout(to); fill(i); } });
+    obs.observe(scope, { childList: true, subtree: true });
+    const to = setTimeout(() => {
+      obs.disconnect();
+      const i = findInput(scope, a.type);
+      if (i) return fill(i);
+      ERR(`No ${a.type} input found for ${a.acr}. Row HTML (for debugging):`, row.outerHTML.slice(0, 2000));
+      fallbackCopy(a, `Opened ${a.acr} but couldn't find the ${a.type} box`);
+    }, 4000);
   }
 
   function renderHistory(led, st) {
@@ -419,6 +519,19 @@
       const el = document.getElementById(b.dataset.box); el.style.display = el.style.display === 'block' ? 'none' : 'block';
     });
     $('#tsr-k').value = cfg.k;
+    const parseMoney = (t) => { const m = String(t).trim().toLowerCase().replace(/[$,\s]/g, '').match(/^([\d.]+)([kmb]?)$/); return m ? +m[1] * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2]] || 1) : null; };
+    if (cfg.budget) $('#tsr-budget').value = money(cfg.budget).replace('$', '');
+    $('#tsr-budget-save').onclick = () => {
+      const v = parseMoney($('#tsr-budget').value);
+      if (v == null) return setStatus('Budget not understood. Use e.g. 5b, 750m or 5000000000.');
+      GM_setValue('budget', v); setStatus(`Rotation budget: ${money(v)}`); renderAll();
+    };
+    $('#tsr-budget-wallet').onclick = () => { // reads the wallet shown in Torn's sidebar (DOM only)
+      const el = document.querySelector('#user-money');
+      const v = el && (parseFloat(el.getAttribute('data-money')) || parseMoney(el.textContent));
+      if (!v) return setStatus("Couldn't read your wallet from the page — type the budget instead.");
+      $('#tsr-budget').value = money(v).replace('$', ''); setStatus('Wallet copied — press Save to use it.');
+    };
     $('#tsr-res').value = Object.entries(cfg.reserved).map(([a, n]) => `${a}:${n}`).join('\n');
     $('#tsr-key-save').onclick = () => {
       const k = $('#tsr-key').value.trim();
