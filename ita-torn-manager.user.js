@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.12.3
+// @version      0.12.5
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -94,6 +94,22 @@
     for (const k of Object.keys(j)) { const r = findStockId(j[k], acr, d + 1); if (r !== null) return r; }
     return null;
   }
+  // Active-benefit stock ids (pay a dividend every 7/31 days). Passive benefits (TCP, MSG, IIL, ...) are never "collectable".
+  function findActiveStockIds(j) {
+    const ids = new Set();
+    const walk = (o, d) => {
+      if (!o || typeof o !== 'object' || d > 5) return;
+      if (typeof o.id === 'number' && typeof o.acronym === 'string') {
+        const b = o.bonus || o.benefit || {};
+        const type = String(b.type || '').toLowerCase();
+        if (type === 'active' || (!type && Number(b.frequency) > 0)) ids.add(o.id);
+        return;
+      }
+      for (const k of Object.keys(o)) walk(o[k], d + 1);
+    };
+    walk(j, 0);
+    return ids;
+  }
   const REFILL_TRUE_MEANS_USED = true; // /user/refills booleans are undocumented; assumed true = already used today (flip if the alert looks inverted)
   const INACTIVE_SECONDS = 86400;    // member alert when last action is 1 day or older
   const API_REFRESH_MS = 300000;     // at most one automatic call per 5 minutes
@@ -104,7 +120,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.12.3';
+  const SCRIPT_VERSION = '0.12.5';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -555,7 +571,7 @@
                 lastTry: 0, backoffUntil: 0, truncated: false, warnOpen: false, keyOpen: false,
                 names: {}, namesAt: 0, demand: null, pageData: null };
   // Home-page extras (api.torn.com only): company trains (only if the key owner is a director) and members inactive 1d+.
-  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, evlId: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
+  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, evlId: null, activeIds: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
 
   function getKey() { try { return localStorage.getItem(KEY_STORAGE) || ''; } catch (e) { return ''; } }
   function saveKey(k) { try { localStorage.setItem(KEY_STORAGE, k); return true; } catch (e) { return false; } }
@@ -689,7 +705,7 @@
   // Looks for a numeric "trains" in a company profile response (shape not guaranteed, so search a few levels; fail closed).
   function findTrains(o, d) {
     if (!o || typeof o !== 'object' || d > 3) return null;
-    if (typeof o.trains === 'number') return o.trains;
+    for (const k of ['trains', 'trains_available', 'available_trains']) if (typeof o[k] === 'number') return o[k];
     for (const k of Object.keys(o)) { const v = findTrains(o[k], d + 1); if (v !== null) return v; }
     return null;
   }
@@ -754,12 +770,17 @@
       // Stock dividends ready to collect (/v2/user/stocks -> stocks[].bonus.available), except EVL.
       if (!extra.blocked && !extra.divOff && Date.now() >= extra.backoffUntil) {
         try {
-          if (extra.evlId === null) {
+          if (extra.evlId === null || extra.activeIds === null) {
             extra.evlId = EVL_FALLBACK_ID;
             const rt = await fetch('https://api.torn.com/v2/torn/stocks?key=' + encodeURIComponent(key));
             const jt = await rt.json();
             if (jt && jt.error) stopOn(jt.error);
-            else { const f = findStockId(jt, 'EVL', 0); if (f !== null) extra.evlId = f; }
+            else {
+              const f = findStockId(jt, 'EVL', 0); if (f !== null) extra.evlId = f;
+              const act = findActiveStockIds(jt);
+              extra.activeIds = act.size ? act : new Set(); // empty set → fall back to the user's own bonus.frequency below
+              if (!act.size) console.warn('[Ita Manager] /torn/stocks had no benefit type info; using bonus.frequency instead');
+            }
           }
           if (!extra.blocked && Date.now() >= extra.backoffUntil) {
             const res = await fetch('https://api.torn.com/v2/user/stocks?key=' + encodeURIComponent(key));
@@ -768,7 +789,11 @@
               stopOn(json.error);
               if (![5, 2, 10, 13, 18].includes(json.error.code)) extra.divOff = true;
             } else if (json && Array.isArray(json.stocks)) {
-              extra.divCount = json.stocks.filter((s2) => s2 && s2.bonus && s2.bonus.available === true && s2.id !== extra.evlId).length;
+              // Only ACTIVE benefits can be collected; passive ones report available=true all the time.
+              const isActive = (s2) => (extra.activeIds && extra.activeIds.size) ? extra.activeIds.has(s2.id) : Number(s2.bonus.frequency) > 0;
+              const ready = json.stocks.filter((s2) => s2 && s2.bonus && s2.bonus.available === true && s2.id !== extra.evlId && isActive(s2));
+              extra.divCount = ready.length;
+              if (ready.length) console.log('[Ita Manager] dividends ready (stock ids):', ready.map((s2) => s2.id).join(', '));
             }
           }
         } catch (e) { console.warn('[Ita Manager] stocks request failed', e); }
@@ -781,9 +806,19 @@
             stopOn(json.error);
             if (![5, 2, 10, 13, 18].includes(json.error.code)) extra.trainsOff = true; // no company / not a director / no access: skip quietly
           } else {
-            const tr = findTrains(json, 0);
-            extra.trains = tr;                 // null when the profile has no "trains" (not a director)
-            if (tr === null) extra.trainsOff = true;
+            let tr = findTrains(json, 0);
+            // The v2 profile may not carry trains: fall back to v1 company "detailed" (company_detailed.trains_available).
+            if (tr === null && !extra.blocked && Date.now() >= extra.backoffUntil) {
+              const r1 = await fetch('https://api.torn.com/company/?selections=detailed&comment=ItaManager&key=' + encodeURIComponent(key));
+              const j1 = await r1.json();
+              if (j1 && j1.error) {
+                stopOn(j1.error);
+                console.warn('[Ita Manager] trains: company detailed error', j1.error.code, j1.error.error);
+              } else tr = findTrains(j1, 0);
+            }
+            extra.trains = tr;                 // null when no trains field anywhere (not a director)
+            if (tr === null) { extra.trainsOff = true; console.warn('[Ita Manager] trains: no trains field found (not director, or key level too low)'); }
+            else console.log('[Ita Manager] trains:', tr);
           }
           // Director only: is the company's total stock 0? (/company/stock -> { stock: [ { in_stock, ... } ] })
           if (extra.trains !== null && !extra.blocked && Date.now() >= extra.backoffUntil) {
@@ -854,7 +889,7 @@
       footer.append(link('Remove key', () => {
         removeKey();
         Object.assign(api, { status: 'nokey', flagged: [], checked: 0, updatedAt: 0, msg: '', blocked: false, backoffUntil: 0, lastTry: 0, names: {}, namesAt: 0, demand: null, pageData: null });
-        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, lastTry: 0, backoffUntil: 0, blocked: false });
+        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, activeIds: null, lastTry: 0, backoffUntil: 0, blocked: false });
         redraw();
       }));
       wrap.append(footer);
