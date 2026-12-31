@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn Stock Rotation (40-day mean reversion + profit log)
 // @namespace    itaporarox.torn
-// @version      2.3.0
+// @version      2.4.0
 // @description  40-day mean-reversion ranking for rotating Torn stocks + automatic log of your buys/sells and profit. Never buys or sells on its own.
 // @match        https://www.torn.com/page.php?sid=stocks*
 // @grant        GM_xmlhttpRequest
@@ -10,6 +10,9 @@
 // @grant        GM_addStyle
 // @connect      tornsy.com
 // @connect      api.torn.com
+// @connect      raw.githubusercontent.com
+// @updateURL    https://raw.githubusercontent.com/itaporarox/torn-scripts/main/torn-stock-rotation.user.js
+// @downloadURL  https://raw.githubusercontent.com/itaporarox/torn-scripts/main/torn-stock-rotation.user.js
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -26,6 +29,8 @@
  *   (to detect your buys/sells), and torn→stocks once a day (id→acronym map). Allowed.
  * - tornsy.com (external, public, no key): current prices and daily history.
  *   None of your data and never your key is sent there.
+ * - raw.githubusercontent.com: every 6h the script downloads its own file (plain GET, nothing sent)
+ *   only to read the @version line and show an "update available" link.
  */
 
 (function () {
@@ -39,6 +44,9 @@
   const POLL_MS = 60000;           // refresh while the page is open
   const SELL_FEE = 0.001;          // Torn sell fee (0.1%)
   const PI_RATE = 800000 / 1.66e9; // private island: daily yield per $ (comparison)
+  const SCRIPT_VERSION = '2.4.0';  // keep equal to @version
+  const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/torn-stock-rotation.user.js';
+  const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const LOG = (...a) => console.log('[StockRotation]', ...a);
   const ERR = (...a) => console.error('[StockRotation]', ...a);
 
@@ -268,10 +276,35 @@
     document.body.appendChild(a); a.click(); a.remove(); // local download, no network
   }
 
+  // ───────────── Update notice ─────────────
+  const newer = (a, b) => { const x = a.split('.').map(Number), y = b.split('.').map(Number);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) { if ((x[i] || 0) !== (y[i] || 0)) return (x[i] || 0) > (y[i] || 0); } return false; };
+  function renderUpdate() {
+    const latest = (GM_getValue('upd', {}) || {}).latest, box = $('#tsr-upd');
+    if (!box) return;
+    box.innerHTML = latest && newer(latest, SCRIPT_VERSION)
+      ? `<a href="${UPDATE_URL}" target="_blank" rel="noopener" class="banner" style="display:block;color:#ffd866;text-decoration:none">⬆ Update available: v${latest} (you have v${SCRIPT_VERSION}) — tap to update</a>` : '';
+  }
+  function checkUpdate() {
+    const c = GM_getValue('upd', {}) || {};
+    renderUpdate();
+    if (c.at && Date.now() - c.at < UPDATE_CHECK_MS) return;
+    GM_setValue('upd', { at: Date.now(), latest: c.latest || '' }); // remember the attempt even if it fails
+    GM_xmlhttpRequest({
+      method: 'GET', url: UPDATE_URL + '?t=' + Date.now(), timeout: 15000,
+      onload: (r) => {
+        const m = /@version\s+([0-9.]+)/.exec(r.responseText || '');
+        if (m) { GM_setValue('upd', { at: Date.now(), latest: m[1] }); renderUpdate(); }
+      },
+      onerror: () => ERR('Update check failed'),
+    });
+  }
+
   // ───────────── UI ─────────────
   function panelHTML() {
     return `
-      <h3>📈 Stock Rotation</h3>
+      <h3>📈 Stock Rotation <span class="mut" style="font-size:11px">v${SCRIPT_VERSION}</span></h3>
+      <div id="tsr-upd"></div>
       <button id="tsr-run">Refresh ranking</button>
       <button data-box="tsr-cfg">⚙ Config</button>
       <button data-box="tsr-hist">📒 History</button>
@@ -590,6 +623,7 @@
     const p = document.createElement('div'); p.id = 'tsr'; p.innerHTML = panelHTML();
     (host || document.body).prepend(p);
     wire();
+    checkUpdate();
     tick(false);
     if (cfg.apiKey) startPolling();
   }, 500);
