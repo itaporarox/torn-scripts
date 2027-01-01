@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.13.0
+// @version      0.14.0
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -31,6 +31,7 @@
  *    of the name. Results are cached in localStorage for 12 hours (player id -> minutes/day). It never clicks anything on the page.
  *  - No other external sites, no websockets, no cookies. Crime data from the API is kept in memory only (never stored).
  *  - The API key is stored ONLY in this browser's localStorage, is sent only to api.torn.com, never shared.
+ *  - Trains fallback: if the v2 company profile has no trains, GET api.torn.com/company/?selections=detailed (same key, read-only).
  *  - Key access level needed: Limited for the Private Island and stock dividend alerts (GET /v2/user/properties, /v2/user/stocks, plus public
  *    /v2/torn/stocks to identify EVL); Minimal is enough for everything else (a key with faction API access / organized crimes).
  *  - With a working key the script also looks at crimes in Planning finishing within DEMAND_WINDOW_H hours
@@ -87,7 +88,15 @@
   const EXTRA_REFRESH_MS = 900000;   // home-only extras (trains, inactive members): at most one round per 15 minutes
   const TRAINS_ALERT = 20;           // director alert when company trains >= this (assumes +1 train/day, so 20 means >20 soon)
   const PI_EXPIRY_DAYS = 2;        // alert when a rented Private Island has this many days (or fewer) left
-  const EVL_FALLBACK_ID = 27;      // used only if /torn/stocks can't be read
+  // Passive benefit blocks are reported as bonus.available all the time by the API, so they never count as a dividend (wiki list) + EVL (skipped on purpose).
+  const NO_DIVIDEND_ACRS = ['ELT', 'IIL', 'IST', 'LOS', 'MSG', 'SYS', 'TCP', 'TGP', 'TCI', 'TCM', 'WSU', 'WLT', 'YAZ', 'EVL'];
+  const STOCKS_URL = 'https://www.torn.com/page.php?sid=stocks';
+  function stockAcrMap(j, out, d) {
+    if (!j || typeof j !== 'object' || d > 5) return out;
+    if (typeof j.id === 'number' && typeof j.acronym === 'string') out[j.id] = j.acronym;
+    for (const k of Object.keys(j)) stockAcrMap(j[k], out, d + 1);
+    return out;
+  }
   function findStockId(j, acr, d) {
     if (!j || typeof j !== 'object' || d > 5) return null;
     if (j.acronym === acr && typeof j.id === 'number') return j.id;
@@ -104,7 +113,7 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.13.0';
+  const SCRIPT_VERSION = '0.14.0';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
@@ -571,7 +580,7 @@
                 lastTry: 0, backoffUntil: 0, truncated: false, warnOpen: false, keyOpen: false,
                 names: {}, namesAt: 0, demand: null, pageData: null };
   // Home-page extras (api.torn.com only): company trains (only if the key owner is a director) and members inactive 1d+.
-  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, evlId: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
+  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, acr: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
 
   function getKey() { try { return localStorage.getItem(KEY_STORAGE) || ''; } catch (e) { return ''; } }
   function saveKey(k) { try { localStorage.setItem(KEY_STORAGE, k); return true; } catch (e) { return false; } }
@@ -706,6 +715,8 @@
   function findTrains(o, d) {
     if (!o || typeof o !== 'object' || d > 3) return null;
     if (typeof o.trains === 'number') return o.trains;
+    if (typeof o.trains_available === 'number') return o.trains_available;
+    if (typeof o.available_trains === 'number') return o.available_trains;
     for (const k of Object.keys(o)) { const v = findTrains(o[k], d + 1); if (v !== null) return v; }
     return null;
   }
@@ -770,21 +781,22 @@
       // Stock dividends ready to collect (/v2/user/stocks -> stocks[].bonus.available), except EVL.
       if (!extra.blocked && !extra.divOff && Date.now() >= extra.backoffUntil) {
         try {
-          if (extra.evlId === null) {
-            extra.evlId = EVL_FALLBACK_ID;
+          if (!extra.acr) {
             const rt = await fetch('https://api.torn.com/v2/torn/stocks?key=' + encodeURIComponent(key));
             const jt = await rt.json();
             if (jt && jt.error) stopOn(jt.error);
-            else { const f = findStockId(jt, 'EVL', 0); if (f !== null) extra.evlId = f; }
+            else { const m = stockAcrMap(jt, {}, 0); if (Object.keys(m).length > 10) extra.acr = m; }
           }
-          if (!extra.blocked && Date.now() >= extra.backoffUntil) {
+          if (extra.acr && !extra.blocked && Date.now() >= extra.backoffUntil) {
             const res = await fetch('https://api.torn.com/v2/user/stocks?key=' + encodeURIComponent(key));
             const json = await res.json();
             if (json && json.error) {
               stopOn(json.error);
               if (![5, 2, 10, 13, 18].includes(json.error.code)) extra.divOff = true;
             } else if (json && Array.isArray(json.stocks)) {
-              extra.divCount = json.stocks.filter((s2) => s2 && s2.bonus && s2.bonus.available === true && s2.id !== extra.evlId).length;
+              const ready = json.stocks.filter((s2) => s2 && s2.bonus && s2.bonus.available === true && NO_DIVIDEND_ACRS.indexOf(extra.acr[s2.id]) === -1).map((s2) => extra.acr[s2.id] || s2.id);
+              extra.divCount = ready.length;
+              console.log('[Ita Manager] dividends ready:', ready.join(',') || '-');
             }
           }
         } catch (e) { console.warn('[Ita Manager] stocks request failed', e); }
@@ -797,8 +809,16 @@
             stopOn(json.error);
             if (![5, 2, 10, 13, 18].includes(json.error.code)) extra.trainsOff = true; // no company / not a director / no access: skip quietly
           } else {
-            const tr = findTrains(json, 0);
-            extra.trains = tr;                 // null when the profile has no "trains" (not a director)
+            let tr = findTrains(json, 0);
+            if (tr === null) {
+              // Fallback: older company endpoint ("detailed" carries trains_available for the director).
+              const r1 = await fetch('https://api.torn.com/company/?selections=detailed&key=' + encodeURIComponent(key));
+              const j1 = await r1.json();
+              if (j1 && j1.error) { console.warn('[Ita Manager] company detailed error', j1.error.code); if ([5, 2, 10, 13, 18].includes(j1.error.code)) stopOn(j1.error); }
+              else tr = findTrains(j1, 0);
+              console.log('[Ita Manager] trains:', tr === null ? 'no trains field found' : tr);
+            }
+            extra.trains = tr;                 // null when neither endpoint has trains (not a director)
             if (tr === null) extra.trainsOff = true;
           }
           // Director only: is the company's total stock 0? (/company/stock -> { stock: [ { in_stock, ... } ] })
@@ -1032,7 +1052,7 @@
     if (api.status !== 'ok' || !api.pageData || !api.demand) return applySnooze(out);
     const st = readStoredScopes();
     const ev = evaluateDemand(api.pageData, st ? st.n : null);
-    out.spawn = !!(ev.next || ev.blocked);
+    out.spawn = !!(ev.next || ev.blocked) && !(st && st.n < 40); // known scope under 40: nothing to spawn yet
     return applySnooze(out);
   }
   function applySnooze(out) {
@@ -1077,7 +1097,7 @@
       if (a.refill) parts.push(alertRow('refill', '⚠ Energy refill not used today'));
       if (a.piUnrented > 0) parts.push(alertRow('piUnrented', '⚠ Private Island not rented'));
       if (a.piExpiring > 0) parts.push(alertRow('piExpiring', `⚠ Private Island rent ends in ${PI_EXPIRY_DAYS}d or less`));
-      if (a.div > 0) parts.push(alertRow('div', `⚠ ${a.div} stock dividend${a.div === 1 ? '' : 's'} to collect`));
+      if (a.div > 0) parts.push(alertRow('div', '', el('a', { className: 'ocsh-warn ocsh-h-line', href: STOCKS_URL, textContent: '⚠ Stock dividends to collect ›', style: { textDecoration: 'none' } })));
       if (a.stockEmpty) parts.push(alertRow('stockEmpty', '⚠ Company stock is 0'));
       if (a.inactive > 0) {
         const tog = el('button', { type: 'button', className: 'ocsh-warn ocsh-h-tog', textContent: `⚠ ${a.inactive} member${a.inactive === 1 ? '' : 's'} inactive 1d+ ${home.inactiveOpen ? '▾' : '▸'}` });
