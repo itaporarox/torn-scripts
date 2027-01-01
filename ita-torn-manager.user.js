@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ita's Torn Manager
 // @namespace    torn-oc-spawn-helper
-// @version      0.12.6
+// @version      0.13.0
 // @description  Torn manager: OC spawn helper on the Recruiting tab (one native click per press), home-page alerts (spawn, members under reqs, inactive members, trains, stock, refill) and average daily activity on the userlist.
 // @match        https://www.torn.com/factions.php*
 // @match        https://www.torn.com/index.php*
@@ -94,19 +94,6 @@
     for (const k of Object.keys(j)) { const r = findStockId(j[k], acr, d + 1); if (r !== null) return r; }
     return null;
   }
-  // Passive benefit stocks (wiki.torn.com/wiki/Stock): they never have anything to collect, but the API marks them
-  // bonus.available=true all the time. EVL is skipped on purpose (user's choice).
-  const NO_COLLECT_ACRONYMS = new Set(['ELT', 'IIL', 'IST', 'LOS', 'MSG', 'SYS', 'TCP', 'TGP', 'TCI', 'TCM', 'WSU', 'WLT', 'YAZ', 'EVL']);
-  function stockIdMap(j) { // { id: 'ACR' } from /torn/stocks, whatever its exact shape
-    const map = {};
-    const walk = (o, d) => {
-      if (!o || typeof o !== 'object' || d > 5) return;
-      if (typeof o.id === 'number' && typeof o.acronym === 'string') { map[o.id] = o.acronym.toUpperCase(); return; }
-      for (const k of Object.keys(o)) walk(o[k], d + 1);
-    };
-    walk(j, 0);
-    return map;
-  }
   const REFILL_TRUE_MEANS_USED = true; // /user/refills booleans are undocumented; assumed true = already used today (flip if the alert looks inverted)
   const INACTIVE_SECONDS = 86400;    // member alert when last action is 1 day or older
   const API_REFRESH_MS = 300000;     // at most one automatic call per 5 minutes
@@ -117,12 +104,24 @@
   // At most once per UPDATE_CHECK_MS the script downloads its own script file (plain GET, nothing sent) from the
   // URL below only to read its "@version" line, and shows a link if a newer version exists. Keep SCRIPT_VERSION
   // equal to the @version line in the header.
-  const SCRIPT_VERSION = '0.12.6';
+  const SCRIPT_VERSION = '0.13.0';
   const UPDATE_URL = 'https://raw.githubusercontent.com/itaporarox/torn-scripts/main/ita-torn-manager.user.js';
   const UPDATE_CHECK_MS = 6 * 3600 * 1000;
   const UPDATE_STORAGE = 'ocsh_update_check';
-  const SPAWN_MIN_SCOPE = 40;               // home box: no "Spawn needed" below this many scope
   const SCOPES_STORAGE = 'ocsh_scopes';     // last scope count seen on the OC page (used by the home-page box)
+  const SNOOZE_STORAGE = 'ocsh_home_snooze'; // { alertKey: untilTimestampMs } - alerts you hid for 24h (this browser only)
+  const SNOOZE_MS = 24 * 3600 * 1000;
+  function readSnooze() {
+    try {
+      const o = JSON.parse(localStorage.getItem(SNOOZE_STORAGE) || '{}') || {};
+      const now = Date.now(), out = {};
+      Object.keys(o).forEach((k) => { if (typeof o[k] === 'number' && o[k] > now) out[k] = o[k]; });
+      return out;
+    } catch (e) { return {}; }
+  }
+  function snoozeAlert(k) {
+    try { const o = readSnooze(); o[k] = Date.now() + SNOOZE_MS; localStorage.setItem(SNOOZE_STORAGE, JSON.stringify(o)); } catch (e) { /* ignore */ }
+  }
   const HOME_STORAGE = 'ocsh_home_prefs';   // floating box position + collapsed state
 
   // ---- Demand mode (only when the API key works) -----------------------------
@@ -412,6 +411,9 @@
       #oc-spawn-helper-home .ocsh-h-collapsed{border-radius:5px}
       #oc-spawn-helper-home #oc-spawn-helper{margin:0;padding:0;border:0;background:transparent}
       #oc-spawn-helper-home .ocsh-h-line{margin:0 0 3px;font-size:12px}
+      #oc-spawn-helper-home .ocsh-h-row{display:flex;align-items:flex-start;gap:6px}
+      #oc-spawn-helper-home .ocsh-h-row>.ocsh-h-line,#oc-spawn-helper-home .ocsh-h-row>.ocsh-h-tog{flex:1 1 auto;margin:0 0 3px}
+      #oc-spawn-helper-home .ocsh-h-x{flex:0 0 auto;background:none;border:0;color:#999;font-size:13px;line-height:1;padding:0 2px;cursor:pointer}
       #oc-spawn-helper-home .ocsh-h-tog{display:block;background:none;border:0;padding:0;margin:0 0 3px;font-size:12px;text-align:left;cursor:pointer;font-family:inherit}
       #oc-spawn-helper-home .ocsh-h-list{max-height:160px;overflow:auto;margin:0 0 4px;padding-left:16px;font-size:12px}
       #oc-spawn-helper-home .ocsh-h-list a{color:#7fc4e8}
@@ -569,7 +571,7 @@
                 lastTry: 0, backoffUntil: 0, truncated: false, warnOpen: false, keyOpen: false,
                 names: {}, namesAt: 0, demand: null, pageData: null };
   // Home-page extras (api.torn.com only): company trains (only if the key owner is a director) and members inactive 1d+.
-  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, evlId: null, idMap: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
+  const extra = { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, evlId: null, lastTry: 0, backoffUntil: 0, inflight: false, blocked: false };
 
   function getKey() { try { return localStorage.getItem(KEY_STORAGE) || ''; } catch (e) { return ''; } }
   function saveKey(k) { try { localStorage.setItem(KEY_STORAGE, k); return true; } catch (e) { return false; } }
@@ -703,7 +705,7 @@
   // Looks for a numeric "trains" in a company profile response (shape not guaranteed, so search a few levels; fail closed).
   function findTrains(o, d) {
     if (!o || typeof o !== 'object' || d > 3) return null;
-    for (const k of ['trains', 'trains_available', 'available_trains']) if (typeof o[k] === 'number') return o[k];
+    if (typeof o.trains === 'number') return o.trains;
     for (const k of Object.keys(o)) { const v = findTrains(o[k], d + 1); if (v !== null) return v; }
     return null;
   }
@@ -768,24 +770,21 @@
       // Stock dividends ready to collect (/v2/user/stocks -> stocks[].bonus.available), except EVL.
       if (!extra.blocked && !extra.divOff && Date.now() >= extra.backoffUntil) {
         try {
-          if (extra.idMap === null) {
+          if (extra.evlId === null) {
+            extra.evlId = EVL_FALLBACK_ID;
             const rt = await fetch('https://api.torn.com/v2/torn/stocks?key=' + encodeURIComponent(key));
             const jt = await rt.json();
             if (jt && jt.error) stopOn(jt.error);
-            else { const m = stockIdMap(jt); if (Object.keys(m).length) extra.idMap = m; else console.warn('[Ita Manager] /torn/stocks: no id/acronym pairs found'); }
+            else { const f = findStockId(jt, 'EVL', 0); if (f !== null) extra.evlId = f; }
           }
-          if (extra.idMap && !extra.blocked && Date.now() >= extra.backoffUntil) {
+          if (!extra.blocked && Date.now() >= extra.backoffUntil) {
             const res = await fetch('https://api.torn.com/v2/user/stocks?key=' + encodeURIComponent(key));
             const json = await res.json();
             if (json && json.error) {
               stopOn(json.error);
               if (![5, 2, 10, 13, 18].includes(json.error.code)) extra.divOff = true;
             } else if (json && Array.isArray(json.stocks)) {
-              const ready = json.stocks.filter((s2) => s2 && s2.bonus && s2.bonus.available === true)
-                .map((s2) => extra.idMap[s2.id] || ('#' + s2.id))
-                .filter((acr) => !NO_COLLECT_ACRONYMS.has(acr));
-              extra.divCount = ready.length;
-              console.log('[Ita Manager] dividends ready:', ready.join(', ') || 'none');
+              extra.divCount = json.stocks.filter((s2) => s2 && s2.bonus && s2.bonus.available === true && s2.id !== extra.evlId).length;
             }
           }
         } catch (e) { console.warn('[Ita Manager] stocks request failed', e); }
@@ -798,19 +797,9 @@
             stopOn(json.error);
             if (![5, 2, 10, 13, 18].includes(json.error.code)) extra.trainsOff = true; // no company / not a director / no access: skip quietly
           } else {
-            let tr = findTrains(json, 0);
-            // The v2 profile may not carry trains: fall back to v1 company "detailed" (company_detailed.trains_available).
-            if (tr === null && !extra.blocked && Date.now() >= extra.backoffUntil) {
-              const r1 = await fetch('https://api.torn.com/company/?selections=detailed&comment=ItaManager&key=' + encodeURIComponent(key));
-              const j1 = await r1.json();
-              if (j1 && j1.error) {
-                stopOn(j1.error);
-                console.warn('[Ita Manager] trains: company detailed error', j1.error.code, j1.error.error);
-              } else tr = findTrains(j1, 0);
-            }
-            extra.trains = tr;                 // null when no trains field anywhere (not a director)
-            if (tr === null) { extra.trainsOff = true; console.warn('[Ita Manager] trains: no trains field found (not director, or key level too low)'); }
-            else console.log('[Ita Manager] trains:', tr);
+            const tr = findTrains(json, 0);
+            extra.trains = tr;                 // null when the profile has no "trains" (not a director)
+            if (tr === null) extra.trainsOff = true;
           }
           // Director only: is the company's total stock 0? (/company/stock -> { stock: [ { in_stock, ... } ] })
           if (extra.trains !== null && !extra.blocked && Date.now() >= extra.backoffUntil) {
@@ -881,7 +870,7 @@
       footer.append(link('Remove key', () => {
         removeKey();
         Object.assign(api, { status: 'nokey', flagged: [], checked: 0, updatedAt: 0, msg: '', blocked: false, backoffUntil: 0, lastTry: 0, names: {}, namesAt: 0, demand: null, pageData: null });
-        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, idMap: null, lastTry: 0, backoffUntil: 0, blocked: false });
+        Object.assign(extra, { trains: null, trainsOff: false, inactive: null, inactiveList: [], stockEmpty: null, refillUnused: null, refillOff: false, piUnrented: null, piExpiring: null, propsOff: false, divCount: null, divOff: false, lastTry: 0, backoffUntil: 0, blocked: false });
         redraw();
       }));
       wrap.append(footer);
@@ -1040,11 +1029,15 @@
   function homeAlerts() {
     const out = { spawn: false, flagged: api.status === 'ok' ? api.flagged.length : 0,
                   inactive: extra.inactive || 0, stockEmpty: extra.stockEmpty === true, refill: extra.refillUnused === true, piUnrented: extra.piUnrented || 0, piExpiring: extra.piExpiring || 0, div: extra.divCount || 0, trains: (typeof extra.trains === 'number' && extra.trains >= TRAINS_ALERT) ? extra.trains : 0 };
-    if (api.status !== 'ok' || !api.pageData || !api.demand) return out;
+    if (api.status !== 'ok' || !api.pageData || !api.demand) return applySnooze(out);
     const st = readStoredScopes();
     const ev = evaluateDemand(api.pageData, st ? st.n : null);
-    // Only nag about spawning with 40+ scope (unknown scope count → still show)
-    out.spawn = !!(ev.next || ev.blocked) && !(st && st.n < SPAWN_MIN_SCOPE);
+    out.spawn = !!(ev.next || ev.blocked);
+    return applySnooze(out);
+  }
+  function applySnooze(out) {
+    const z = readSnooze();
+    Object.keys(z).forEach((k) => { if (k in out) out[k] = (typeof out[k] === 'boolean') ? false : 0; });
     return out;
   }
 
@@ -1053,6 +1046,13 @@
     if (api.status === 'error' && api.blocked) return true; // key problem the user must fix
     const a = homeAlerts();
     return a.spawn || a.flagged > 0 || a.inactive > 0 || a.trains > 0 || a.stockEmpty || a.refill || a.piUnrented > 0 || a.piExpiring > 0 || a.div > 0;
+  }
+
+  // One alert line with a small x: hides that alert for 24h (only writes localStorage and redraws this box; no network).
+  function alertRow(k, text, node) {
+    const x = el('button', { type: 'button', className: 'ocsh-h-x', textContent: '✕', title: 'Hide for 24h' });
+    x.addEventListener('click', () => { snoozeAlert(k); home.sig = ''; updateHome(); });
+    return el('div', { className: 'ocsh-h-row' }, [node || el('div', { className: 'ocsh-warn ocsh-h-line', textContent: text }), x]);
   }
 
   function renderHome() {
@@ -1071,18 +1071,18 @@
       retry.addEventListener('click', () => { Object.assign(api, { blocked: false, backoffUntil: 0, lastTry: 0 }); Object.assign(extra, { blocked: false, lastTry: 0, backoffUntil: 0 }); fetchMembers(true); });
       parts.push(retry);
     } else {
-      if (a.spawn) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Spawn needed' }));
-      if (a.flagged > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.flagged} member${a.flagged === 1 ? '' : 's'} under reqs` }));
-      if (a.trains > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ ${a.trains} trains (use them)` }));
-      if (a.refill) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Energy refill not used today' }));
-      if (a.piUnrented > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Private Island not rented' }));
-      if (a.piExpiring > 0) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: `⚠ Private Island rent ends in ${PI_EXPIRY_DAYS}d or less` }));
-      if (a.div > 0) parts.push(el('a', { className: 'ocsh-warn ocsh-h-line', href: '/page.php?sid=stocks', textContent: '⚠ Stock dividends to collect ›', style: { display: 'block', textDecoration: 'none' } }));
-      if (a.stockEmpty) parts.push(el('div', { className: 'ocsh-warn ocsh-h-line', textContent: '⚠ Company stock is 0' }));
+      if (a.spawn) parts.push(alertRow('spawn', '⚠ Spawn needed'));
+      if (a.flagged > 0) parts.push(alertRow('flagged', `⚠ ${a.flagged} member${a.flagged === 1 ? '' : 's'} under reqs`));
+      if (a.trains > 0) parts.push(alertRow('trains', `⚠ ${a.trains} trains (use them)`));
+      if (a.refill) parts.push(alertRow('refill', '⚠ Energy refill not used today'));
+      if (a.piUnrented > 0) parts.push(alertRow('piUnrented', '⚠ Private Island not rented'));
+      if (a.piExpiring > 0) parts.push(alertRow('piExpiring', `⚠ Private Island rent ends in ${PI_EXPIRY_DAYS}d or less`));
+      if (a.div > 0) parts.push(alertRow('div', `⚠ ${a.div} stock dividend${a.div === 1 ? '' : 's'} to collect`));
+      if (a.stockEmpty) parts.push(alertRow('stockEmpty', '⚠ Company stock is 0'));
       if (a.inactive > 0) {
         const tog = el('button', { type: 'button', className: 'ocsh-warn ocsh-h-tog', textContent: `⚠ ${a.inactive} member${a.inactive === 1 ? '' : 's'} inactive 1d+ ${home.inactiveOpen ? '▾' : '▸'}` });
         tog.addEventListener('click', () => { home.inactiveOpen = !home.inactiveOpen; home.sig = ''; renderHome(); }); // only redraws this box
-        parts.push(tog);
+        parts.push(alertRow('inactive', '', tog));
         if (home.inactiveOpen) {
           const ul = el('ul', { className: 'ocsh-h-list' });
           extra.inactiveList.forEach((m) => {
@@ -1107,7 +1107,7 @@
     fetchMembers(false); // gated: valid key only, at most once per API_REFRESH_MS (api.torn.com only)
     fetchExtras();       // gated: home only, at most once per EXTRA_REFRESH_MS (api.torn.com only)
     const sc = readStoredScopes();
-    const sig = JSON.stringify([api.status, api.updatedAt, api.msg, api.blocked, api.flagged.length, extra.inactive, extra.trains, extra.stockEmpty, extra.refillUnused, extra.piUnrented, extra.piExpiring, extra.divCount, home.inactiveOpen, Object.keys(api.names).length, upd.latest, sc && sc.n, validKey(getKey())]);
+    const sig = JSON.stringify([api.status, api.updatedAt, api.msg, api.blocked, api.flagged.length, extra.inactive, extra.trains, extra.stockEmpty, extra.refillUnused, extra.piUnrented, extra.piExpiring, extra.divCount, home.inactiveOpen, Object.keys(api.names).length, upd.latest, sc && sc.n, validKey(getKey()), Object.keys(readSnooze()).sort().join()]);
     if (sig === home.sig) return;
     home.sig = sig;
     renderHome();
@@ -1221,6 +1221,7 @@
   const st = { blocked: false, msg: '', running: false, backoffUntil: 0, done: 0, total: 0, rows: 0, links: 0, excluded: 0 };
   const queue = [];                      // player ids waiting for an API answer
   const queued = new Set();
+  const visIds = new Set();              // ids currently visible on the page
 
   function el(tag, props, kids) {
     const n = document.createElement(tag);
@@ -1260,7 +1261,11 @@
       byId.get(m[1]).push(a);
     });
     const out = [];
+    visIds.clear();
     byId.forEach((as, id) => {
+      // Only players you can actually see: rows hidden by a filter (e.g. TornTools donator filter) are skipped.
+      if (!document.hidden && !as.some((x) => x.getClientRects().length > 0)) return;
+      visIds.add(id);
       // prefer the link that carries the name / honor banner
       const a = as.find((x) => x.matches('a.user.name, [class*="name"]') || x.querySelector('[class*="honor"], img')) || as[0];
       out.push({ id, a });
@@ -1367,6 +1372,7 @@
         const key = getKey();
         if (!validKey(key)) break;
         const id = queue[0];
+        if (!visIds.has(id)) { queue.shift(); queued.delete(id); st.total = Math.max(0, st.total - 1); continue; } // hidden by a filter meanwhile
         try {
           const now = Math.floor(Date.now() / 1000);
           const nowR = await stat(id, now, key);
@@ -1461,7 +1467,8 @@
   });
   mo.observe(document.body, { childList: true, subtree: true });
   window.addEventListener('resize', reposition);
-  setInterval(reposition, 1000); // only moves our own overlay; no network
+  let tick = 0;
+  setInterval(() => { reposition(); if (++tick % 3 === 0 && !document.hidden) { scan(true); box(); } }, 1000); // moves our overlay and notices filter changes; API calls only
 
   scan(true);
   box();
